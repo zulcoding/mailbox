@@ -196,6 +196,40 @@ async def run_checks():
     assert slow.queue.get_nowait() is None  # generator wake sentinel
     print("slow-consumer drop ok")
 
+    # isolation A/B + catchup race + publish under full queue:
+    # dot subscriber must not receive muse event; a message posted
+    # while unsubscribed is recovered via list_inbox (polling truth);
+    # post_message succeeds even with a full slow-consumer queue.
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:18765",
+                                 trust_env=False) as client:
+        async with client.stream(
+                "GET", "/events/stream", params={"recipient": "dot"},
+                headers={"Authorization": f"Bearer {DOT}"}) as resp:
+            assert resp.status_code == 200
+            lines = resp.aiter_lines()
+            await read_until(lines, '"recipient": "dot"')
+            slow = mod._SseSubscriber("dot", asyncio.get_running_loop())
+            assert mod._sse_register(slow)
+            for i in range(mod.SSE_QUEUE_MAX):
+                slow.queue.put_nowait({"message_id": f"fill{i}"})
+            as_principal("dot", ["muse"])
+            posted_muse = json.loads(mod.post_message(
+                "dot", "muse", "for-muse-only", "x"))
+            as_principal("muse", ["dot"])
+            posted_dot = json.loads(mod.post_message(
+                "muse", "dot", "for-dot", "y"))
+            got = await read_until(lines, posted_dot["id"])
+            assert posted_muse["id"] not in "\n".join(got), got
+            await asyncio.sleep(0.2)
+            assert slow.closed  # dropped, post never blocked
+        # catchup: posted while no muse subscriber; list recovers it
+        as_principal("muse", ["dot"])
+        rows = json.loads(mod.list_inbox(
+            "muse", unread_only=True, limit=50, include_body=False,
+            newest_first=True))
+        assert posted_muse["id"] in [r["id"] for r in rows]
+    print("isolation A/B + catchup list + full-queue post ok")
+
     # webhook events regression: list + notify with no subs is a no-op
     result = await mod._handle_events_method("events/list", {})
     assert result["events"][0]["name"] == mod.EVENT_NAME
