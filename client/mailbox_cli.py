@@ -1327,7 +1327,21 @@ def _proxy_for(scheme, host):
     if "://" not in raw:
         raw = "http://" + raw
     proxy = urllib.parse.urlsplit(raw)
-    return proxy if proxy.hostname else None
+    if not proxy.hostname:
+        raise RuntimeError("invalid proxy configuration")
+    # Only an explicit HTTP proxy is supported, independent of the
+    # destination scheme. https/socks/other proxy schemes are
+    # rejected here, before any socket is opened or proxy auth is
+    # constructed/sent, and never silently fall back to direct:
+    # treating an https:// proxy as a plain CONNECT endpoint would
+    # downgrade proxy TLS and expose Proxy-Authorization in clear
+    # (Dot PR8 R2 P1). Operators needing TLS-to-proxy or SOCKS
+    # must use a local HTTP proxy endpoint instead.
+    if proxy.scheme.lower() != "http":
+        raise RuntimeError(
+            f"unsupported proxy scheme {proxy.scheme!r}; "
+            "only http:// proxies are supported")
+    return proxy
 
 class _HttpStreamResponse:
     """Minimal streaming response wrapper (read/status/context mgr)."""
@@ -1356,7 +1370,8 @@ def _http_stream(method, path, token, *, body_file=None, size=None,
                 else http.client.HTTPConnection)
     proxy = _proxy_for(parts.scheme, parts.hostname)
     if proxy is not None:
-        conn = conn_cls(proxy.hostname, proxy.port, timeout=FILE_TIMEOUT)
+        conn = conn_cls(proxy.hostname, proxy.port or 80,
+                        timeout=FILE_TIMEOUT)
         if parts.scheme == "https":
             tunnel_headers = {}
             if proxy.username:
@@ -1468,6 +1483,15 @@ def get_file(a, direct):
         "create_file_download", {"file_id": a.file_id}, direct))
     if created.get("status") != "ready":
         raise RuntimeError("create_file_download: not_found")
+    # Explicit metadata contract, zero-byte included: size is a
+    # non-negative int (bool excluded) and sha256 is 64 hex chars.
+    # Anything else discards before streaming/publishing.
+    _size, _sha = created.get("size"), created.get("sha256")
+    if (not isinstance(_size, int) or isinstance(_size, bool)
+            or _size < 0 or not isinstance(_sha, str)
+            or len(_sha) != 64
+            or any(c not in "0123456789abcdef" for c in _sha.lower())):
+        raise RuntimeError("create_file_download: invalid metadata")
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=out.name + ".",
                                suffix=".part")
@@ -1489,7 +1513,14 @@ def get_file(a, direct):
                             extra_headers=extra) as resp:
                         if total and getattr(resp, "status", 206) == 200:
                             # Server ignored Range: restart cleanly.
-                            fh.seek(0); fh.truncate()
+                            # Local seek/truncate failure is storage
+                            # fatal, never resumable network retry.
+                            try:
+                                fh.seek(0); fh.truncate()
+                            except OSError as exc:
+                                raise RuntimeError(
+                                    "download storage write failed; "
+                                    f"discarded: {exc}") from exc
                             total, h = 0, hashlib.sha256()
                         while True:
                             try:
