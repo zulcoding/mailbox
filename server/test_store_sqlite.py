@@ -226,7 +226,7 @@ assert "mixedcase1" not in [m["id"] for m in arch_unread]
 print("archive mixed-case recipient/sender ok")
 
 # scoped ACK contract: middleware must not transport-403 missing/foreign
-# ids; the tool returns per-id not_found/forbidden instead.
+# ids; the tool returns per-id uniform not_found instead.
 def _rpc(tool, args):
     return {"method": "tools/call",
             "params": {"name": tool, "arguments": args}}
@@ -247,9 +247,9 @@ _foreign_ack = json.loads(mod.ack_message("fordot01"))
 assert _foreign_ack["status"] == "not_found", _foreign_ack
 assert "message" not in _foreign_ack, _foreign_ack
 assert json.loads(mod.set_message_status(
-    "fordot01", "done"))["status"] == "forbidden"
+    "fordot01", "done")) == {"id": "fordot01", "status": "not_found"}
 # foreign message untouched by scoped ack attempts
 assert json.loads(mod.list_inbox("muse", unread_only=False,
                                  sender="muse", limit=50)) is not None
-print("scoped ack not_found/forbidden contract ok")
+print("scoped ack uniform not_found contract ok")
 print("R12 ALL PASS")
