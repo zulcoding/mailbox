@@ -75,7 +75,16 @@ ack = json.loads(mod.ack_message("unread01"))
 assert ack["status"] == "acked" and ack["acked_by"] == "muse", ack
 assert ack["message"]["body"] == "hello", ack  # R13 ack-fetch
 batch = json.loads(mod.ack_messages(["unread01", "nope1234", "fordot01"]))
-assert [b["status"] for b in batch] == ["acked", "not_found", "forbidden"], batch
+assert [b["status"] for b in batch] == ["acked", "not_found", "not_found"], batch
+# oracle: foreign (fordot01, recipient dot) == missing shape; no mutation
+assert batch[1] == {"id": "nope1234", "status": "not_found"}
+assert batch[2] == {"id": "fordot01", "status": "not_found"}
+st_foreign = json.loads(mod.set_message_status("fordot01", "done"))
+assert st_foreign == {"id": "fordot01", "status": "not_found"}, st_foreign
+as_principal("dot")
+fordot = json.loads(mod.get_message("fordot01"))
+assert not fordot.get("read") and "status" not in fordot, fordot
+as_principal("muse")
 st = json.loads(mod.set_message_status("unread01", "done"))
 assert st["status"] == "done", st
 cs = json.loads(mod.command_status("cmd-1"))
