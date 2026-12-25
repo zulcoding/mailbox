@@ -577,11 +577,7 @@ class SseWakeSubscriber:
                      os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as f:
             f.write(json.dumps(record) + "\n")
-        tmp = self._dir / "latest.json.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(json.dumps(record) + "\n")
-        os.replace(tmp, self._dir / "latest.json")
+        self._write_latest(record)
         self._seen_set.add(mid)
         self._seen_ids.append(mid)
         if len(self._seen_ids) > 1000:  # bound dedupe memory
@@ -592,6 +588,49 @@ class SseWakeSubscriber:
         self.last_event_at = record["received_at"]
         self._catchup_pending = False
         return True
+
+    def _write_latest(self, record):
+        _ensure_runtime(self._dir)
+        tmp = self._dir / "latest.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(record) + "\n")
+        os.replace(tmp, self._dir / "latest.json")
+
+    def _mark_reconnect_catchup(self):
+        """Surface catchup in latest.json even if no message follows.
+
+        P3 (Dot/Gemini PR5): catchup_pending was only written to
+        latest.json by the next recorded message, so a quiet
+        reconnect left a stale catchup_needed=false on disk and a
+        file-watching consumer never learned it should list_inbox.
+        Preserve the last message record when one exists; otherwise
+        write an explicit marker with message_id=None. Best-effort:
+        a marker write failure must not kill the stream (status()
+        still carries sse_catchup_needed)."""
+        record = None
+        try:
+            parsed = json.loads(
+                (self._dir / "latest.json").read_text())
+            if isinstance(parsed, dict):
+                record = parsed
+        except (OSError, ValueError):
+            record = None
+        if record is None:
+            record = {"message_id": None,
+                      "recipient": self._recipient,
+                      "sender": None,
+                      "created_at": None,
+                      "received_at": None}
+        record["catchup_needed"] = True
+        record["sse_reconnects"] = self.reconnects
+        record["reconnected_at"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%S%z")
+        try:
+            self._write_latest(record)
+        except OSError as exc:
+            self._log("sse catchup marker write failed "
+                      f"{type(exc).__name__}")
 
     def handle_event(self, event_name, data_text) -> bool:
         if event_name != "message":
@@ -690,6 +729,7 @@ class SseWakeSubscriber:
                         if iteration > 1:
                             self.reconnects += 1
                             self._catchup_pending = True
+                            self._mark_reconnect_catchup()
                         self._log("sse connected")
                         event_name, data_lines = None, []
                         healthy = False
