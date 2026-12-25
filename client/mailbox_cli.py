@@ -11,12 +11,18 @@ Usage (from this folder, using .venv):
   .venv/bin/python mailbox_cli.py daemon-status|daemon-start|daemon-stop|daemon-restart
 
 By default calls go through a persistent local daemon (auto-started on
-first use) that fetches the secret path from the server over SSH exactly
-once at startup, keeps it only in memory, and reuses one MCP session.
+first use) that fetches secrets from the server over SSH exactly once
+at startup, keeps them only in memory, and reuses one MCP session.
+Two distinct credentials: the legacy admin MAILBOX_PATH_SECRET for the
+MCP session URL, and the recipient's own principal secret as the SSE
+Bearer (the admin path secret is NOT a valid SSE bearer -- it 401s).
+SSE secret env override for machines without SSH: MAILBOX_SSE_SECRET
+or MAILBOX_PRINCIPAL_SECRET.
 CLI<->daemon is a Unix socket in a private runtime dir (no TCP).
 Rollback / bypass: --direct flag or MAILBOX_CLI_DIRECT=1 restores the
-old per-invocation SSH + initialize behaviour. The secret is never
-stored on disk, logged, or put in argv/env.
+old per-invocation SSH + initialize behaviour. Secrets are never
+stored on disk, logged, or put in argv (the SSE env override above is
+the one deliberate exception, operator-supplied).
 """
 import argparse, asyncio, contextlib, fcntl, json, os, re, socket
 import struct, subprocess, sys, time
@@ -43,8 +49,8 @@ def _sanitize(text, secret_value=None):
     return s[:500]
 
 
-def fetch_secret() -> str:
-    """One SSH fetch of MAILBOX_PATH_SECRET; raises on failure."""
+def _ssh_fetch(remote_command, stdin_text=None, label="mailbox secret"):
+    """One SSH fetch; stdout is the secret, errors sanitized generic."""
     out = subprocess.run(
         ["ssh", "-i", os.path.expanduser("~/.ssh/id_ed25519_halotec"),
          "-o", "BatchMode=yes",
@@ -54,14 +60,92 @@ def fetch_secret() -> str:
          "-o", "ControlPersist=600",
          "-o", "StrictHostKeyChecking=yes",
          "-o", "UserKnownHostsFile=" + os.path.expanduser("~/.ssh/known_hosts"),
-         "rizky@halotec.my.id",
-         "sed -n 's/^MAILBOX_PATH_SECRET=//p' ~/mailbox-mcp/mailbox.env"],
-        capture_output=True, text=True, timeout=SSH_TIMEOUT)
+         "rizky@halotec.my.id", remote_command],
+        input=stdin_text, capture_output=True, text=True,
+        timeout=SSH_TIMEOUT)
     s = out.stdout.strip()
     if not s:
-        raise RuntimeError("could not fetch mailbox secret via SSH: "
+        raise RuntimeError(f"could not fetch {label} via SSH: "
                            + _sanitize(out.stderr.strip()))
     return s
+
+
+def fetch_secret() -> str:
+    """One SSH fetch of MAILBOX_PATH_SECRET (legacy admin MCP path).
+
+    NOT an SSE bearer credential: /events/stream accepts only the
+    recipient's own principal secret (or the admin bearer token), so
+    this value as Bearer always 401s. MCP session behaviour is
+    unchanged; see fetch_principal_secret for the SSE provider."""
+    return _ssh_fetch(
+        "sed -n 's/^MAILBOX_PATH_SECRET=//p' ~/mailbox-mcp/mailbox.env")
+
+
+def sse_recipient() -> str:
+    return (os.environ.get("MAILBOX_SSE_RECIPIENT")
+            or os.environ.get("MAILBOX_RECIPIENT") or "muse").strip().lower()
+
+
+# Runs ON the server over SSH stdin; prints ONLY the requested
+# recipient's principal secret. The full roster (every principal's
+# secret) never leaves the host; errors are generic and never echo
+# env content. argv: recipient [env-file path, tests only].
+_PRINCIPAL_SECRET_SCRIPT = r"""
+import json, os, sys
+recipient = sys.argv[1].strip().lower()
+path = (sys.argv[2] if len(sys.argv) > 2
+        else os.path.expanduser("~/mailbox-mcp/mailbox.env"))
+try:
+    raw = None
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("MAILBOX_PRINCIPAL_SECRETS_JSON="):
+                raw = line.split("=", 1)[1].strip()
+    if raw is None:
+        raise ValueError("absent")
+    if raw[:1] == '"':
+        try:
+            unquoted = json.loads(raw)
+        except ValueError:
+            unquoted = None
+        if isinstance(unquoted, str):
+            raw = unquoted
+    elif len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        raw = raw[1:-1]
+    roster = json.loads(raw)
+    cfg = None
+    for name, entry in roster.items():
+        if isinstance(name, str) and name.strip().lower() == recipient:
+            cfg = entry
+    secret = cfg.get("secret") if isinstance(cfg, dict) else None
+    if not isinstance(secret, str) or not secret.strip("/"):
+        raise ValueError("absent")
+    sys.stdout.write(secret.strip("/") + "\n")
+except Exception:
+    print("principal secret unavailable", file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def fetch_principal_secret(recipient=None) -> str:
+    """SSE bearer secret for one recipient: its own principal secret.
+
+    Env override wins (machines without SSH): MAILBOX_SSE_SECRET,
+    then MAILBOX_PRINCIPAL_SECRET. Otherwise SSH parses the roster
+    server-side and returns only this recipient's entry; the value
+    stays memory-only here (never disk/log; remote argv carries only
+    the recipient name, which is not a credential)."""
+    for name in ("MAILBOX_SSE_SECRET", "MAILBOX_PRINCIPAL_SECRET"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    recipient = (recipient or sse_recipient()).strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", recipient):
+        raise RuntimeError("invalid SSE recipient name")
+    return _ssh_fetch(f"python3 - {recipient}",
+                      stdin_text=_PRINCIPAL_SECRET_SCRIPT,
+                      label="principal secret")
 
 
 def secret() -> str:  # legacy helper, exits like the original CLI
@@ -424,10 +508,7 @@ class SseWakeSubscriber:
         self._dir = Path(runtime_dir)
         # Principal secret subscribes only its own recipient; allow
         # MAILBOX_RECIPIENT so non-muse principals work bearer-only.
-        self._recipient = (recipient
-                           or os.environ.get("MAILBOX_SSE_RECIPIENT")
-                           or os.environ.get("MAILBOX_RECIPIENT")
-                           or "muse")
+        self._recipient = (recipient or sse_recipient()).strip().lower()
         # Neon P2: secret-in-URL is explicit opt-in only
         # (MAILBOX_SECRET_PATH_COMPAT=1, mirroring the server flag);
         # default bearer-only so the secret never lands in proxy
@@ -444,6 +525,9 @@ class SseWakeSubscriber:
         self._not_found_delay = not_found_delay
         self.connected = False
         self.last_event_at = None
+        self.last_connected_at = None
+        self.auth_failed = None  # terminal HTTP 401/403 status, if any
+        self._catchup_pending = False
         self.reconnects = 0
         self.events_seen = 0
         self._seen_ids = []
@@ -476,7 +560,12 @@ class SseWakeSubscriber:
                   "recipient": payload.get("recipient"),
                   "sender": payload.get("sender"),
                   "created_at": payload.get("created_at"),
-                  "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                  "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                  # First event after a reconnect: events may have
+                  # been missed while down; consumer should catch up
+                  # via list_inbox (source of truth), not trust wake.
+                  "catchup_needed": self._catchup_pending,
+                  "sse_reconnects": self.reconnects}
         _ensure_runtime(self._dir)
         events_path = self._dir / "events.jsonl"
         try:
@@ -501,6 +590,7 @@ class SseWakeSubscriber:
             self._seen_ids = self._seen_ids[500:]
         self.events_seen += 1
         self.last_event_at = record["received_at"]
+        self._catchup_pending = False
         return True
 
     def handle_event(self, event_name, data_text) -> bool:
@@ -515,6 +605,9 @@ class SseWakeSubscriber:
     def status(self):
         return {"sse_connected": self.connected,
                 "sse_last_event_at": self.last_event_at,
+                "sse_last_connected_at": self.last_connected_at,
+                "sse_auth_failed": self.auth_failed,
+                "sse_catchup_needed": self._catchup_pending,
                 "sse_reconnects": self.reconnects,
                 "sse_events_seen": self.events_seen}
 
@@ -575,18 +668,43 @@ class SseWakeSubscriber:
                                              stop_event)
                             slow_waited = True
                             break
+                        if status in (401, 403):
+                            # Auth verdict on the principal secret /
+                            # recipient pair: retrying the same cached
+                            # credential cannot succeed, and falling
+                            # back to secret-in-URL is forbidden (Neon
+                            # P2). Terminal until daemon restart with
+                            # a fixed secret; polling continues.
+                            self.connected = False
+                            self.auth_failed = status
+                            self._log(
+                                f"sse auth failed HTTP {status}; not "
+                                "retrying (principal secret/recipient "
+                                "mismatch), polling continues")
+                            return
                         if status != 200:
                             raise RuntimeError(f"sse HTTP {status}")
                         self.connected = True
+                        self.last_connected_at = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S%z")
                         if iteration > 1:
                             self.reconnects += 1
+                            self._catchup_pending = True
                         self._log("sse connected")
                         event_name, data_lines = None, []
+                        healthy = False
                         async for line in lines:
-                            backoff = self._backoff_base  # healthy
                             if stop_event.is_set():
                                 break
                             if line.startswith(":"):
+                                # Heartbeat proves the stream is really
+                                # alive; the initial ready line alone
+                                # does not reset backoff (a proxy that
+                                # drops right after ready must not pin
+                                # retries at the base delay).
+                                if not healthy:
+                                    healthy = True
+                                    backoff = self._backoff_base
                                 continue  # heartbeat comment
                             if line.startswith("event:"):
                                 event_name = line[6:].strip()
@@ -594,6 +712,10 @@ class SseWakeSubscriber:
                                 data_lines.append(line[5:].strip())
                             elif line == "":
                                 if data_lines:
+                                    if event_name == "message" \
+                                            and not healthy:
+                                        healthy = True
+                                        backoff = self._backoff_base
                                     self.handle_event(
                                         event_name,
                                         "\n".join(data_lines))
@@ -618,8 +740,13 @@ class DaemonCore:
     """One secret fetch, one reused MCP session, serialized calls."""
 
     def __init__(self, secret_provider=fetch_secret, session_factory=None,
-                 log_fn=None, call_timeout=None, list_timeout=None):
+                 log_fn=None, call_timeout=None, list_timeout=None,
+                 sse_secret_provider=None):
         self._secret_provider = secret_provider
+        # SSE bearer = recipient principal secret, a DIFFERENT
+        # credential from the MCP admin path secret above.
+        self._sse_secret_provider = (sse_secret_provider
+                                     or fetch_principal_secret)
         if session_factory is not None:
             self._session_factory = session_factory
         elif os.environ.get("MAILBOX_DAEMON_SDK") == "1":
@@ -630,6 +757,9 @@ class DaemonCore:
         self._call_timeout = MCP_TIMEOUT if call_timeout is None else call_timeout
         self._list_timeout = LIST_TIMEOUT if list_timeout is None else list_timeout
         self._secret = None
+        self._sse_secrets = {}  # recipient -> principal secret, memory only
+        self._sse_secret_lock = asyncio.Lock()
+        self.sse_secret_fetch_count = 0
         self.ssh_fetch_count = 0
         self.session_inits = 0
         self.reconnects = 0
@@ -651,6 +781,17 @@ class DaemonCore:
                     self._secret_provider)
                 self._log(f"ssh_fetch_ok count={self.ssh_fetch_count}")
             return self._secret
+
+    async def ensure_sse_secret(self, recipient=None):
+        recipient = (recipient or sse_recipient()).strip().lower()
+        async with self._sse_secret_lock:
+            if recipient not in self._sse_secrets:
+                self.sse_secret_fetch_count += 1
+                self._sse_secrets[recipient] = await asyncio.to_thread(
+                    self._sse_secret_provider, recipient)
+                self._log(f"sse_secret_ok recipient={recipient} "
+                          f"count={self.sse_secret_fetch_count}")
+            return self._sse_secrets[recipient]
 
     async def ensure_session(self):
         if self._session is not None:
@@ -786,6 +927,9 @@ class DaemonCore:
             st.update(self.sse.status())
         else:
             st.update({"sse_connected": False, "sse_last_event_at": None,
+                       "sse_last_connected_at": None,
+                       "sse_auth_failed": None,
+                       "sse_catchup_needed": False,
                        "sse_reconnects": 0, "sse_events_seen": 0})
         return st
 
@@ -902,8 +1046,10 @@ async def serve_daemon(d=None, core=None):
     sse_task = None
     if os.environ.get("MAILBOX_DAEMON_SSE") != "0":
         if core.sse is None:
+            recipient = sse_recipient()
             core.sse = SseWakeSubscriber(
-                core.ensure_secret, d,
+                lambda: core.ensure_sse_secret(recipient), d,
+                recipient=recipient,
                 log_fn=lambda m: _log(d, m))
         sse_task = asyncio.create_task(core.sse.run(stop_event))
     try:
