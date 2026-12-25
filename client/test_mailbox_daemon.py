@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Unit tests for mailbox_cli daemon mode. Fake MCP + fake secret only."""
+import asyncio, contextlib, json, os, socket, stat, sys, tempfile
+import threading, types, unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mailbox_cli as mc
+
+
+def _res(text):
+    return types.SimpleNamespace(
+        content=[types.SimpleNamespace(text=text)])
+
+
+class FakeSession:
+    def __init__(self, factory):
+        self.factory = factory
+
+    async def initialize(self):
+        if self.factory.fail_init:
+            self.factory.fail_init -= 1
+            raise RuntimeError("init boom https://mailbox.halotec.my.id/"
+                               "FAKESECRET/mcp")
+
+    async def call_tool(self, tool, args):
+        self.factory.calls.append((tool, dict(args)))
+        if self.factory.delay:
+            await asyncio.sleep(self.factory.delay)
+        if self.factory.fail_calls:
+            self.factory.fail_calls -= 1
+            raise RuntimeError("transport boom")
+        if tool == "ping":
+            return _res("pong fake")
+        if tool == "list_inbox":
+            if args.get("unread_only"):
+                return _res(json.dumps(self.factory.unread))
+            return _res(json.dumps(self.factory.all_rows))
+        if tool == "post_message":
+            return _res(json.dumps({"id": "fake1234", "status": "posted"}))
+        if tool == "ack_message":
+            return _res(json.dumps({"id": args["message_id"],
+                                    "status": "acked"}))
+        raise AssertionError(tool)
+
+
+class FakeFactory:
+    def __init__(self):
+        self.inits = 0
+        self.calls = []
+        self.fail_init = 0
+        self.fail_calls = 0
+        self.delay = 0
+        self.unread = []
+        self.all_rows = [{"id": "a"}, {"id": "b"}]
+
+    @contextlib.asynccontextmanager
+    async def __call__(self, url):
+        assert "FAKESECRET" in url
+        self.inits += 1
+        yield FakeSession(self)
+
+
+def make_core(factory=None, logs=None, **kw):
+    factory = factory or FakeFactory()
+    secret_calls = []
+
+    def provider():
+        secret_calls.append(1)
+        return "FAKESECRET"
+
+    core = mc.DaemonCore(secret_provider=provider, session_factory=factory,
+                         log_fn=(logs.append if logs is not None else None),
+                         **kw)
+    return core, factory, secret_calls
+
+
+class CoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_secret_once_and_session_reuse(self):
+        core, factory, secret_calls = make_core()
+        for _ in range(3):
+            self.assertEqual(await core.call("ping", {}), "pong fake")
+        await core.call("post_message", {"body": "x"})
+        self.assertEqual(len(secret_calls), 1)
+        self.assertEqual(core.ssh_fetch_count, 1)
+        self.assertEqual(factory.inits, 1)
+        self.assertEqual(core.session_inits, 1)
+        await core.close_session()
+
+    async def test_read_retry_after_reconnect(self):
+        core, factory, _ = make_core()
+        factory.fail_calls = 1
+        out = await core.call("list_inbox", {"recipient": "muse"})
+        self.assertEqual(json.loads(out), factory.all_rows)
+        self.assertEqual(factory.inits, 2)
+        self.assertEqual(core.reconnects, 1)
+        await core.close_session()
+
+    async def test_post_no_retry_unknown(self):
+        core, factory, _ = make_core()
+        factory.fail_calls = 1
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("post_message", {"body": "secret-body-marker"})
+        self.assertTrue(cm.exception.unknown_outcome)
+        self.assertEqual(len(factory.calls), 1)
+        self.assertEqual(factory.inits, 1)
+        await core.close_session()
+
+    async def test_ack_no_retry_unknown(self):
+        core, factory, _ = make_core()
+        factory.fail_calls = 1
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("ack_message", {"message_id": "x"})
+        self.assertTrue(cm.exception.unknown_outcome)
+        self.assertEqual(len(factory.calls), 1)
+        await core.close_session()
+
+    async def test_init_failure_post_not_unknown_and_secret_sanitized(self):
+        core, factory, _ = make_core()
+        factory.fail_init = 1
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("post_message", {"body": "x"})
+        self.assertFalse(cm.exception.unknown_outcome)
+        self.assertNotIn("FAKESECRET", str(cm.exception))
+        await core.close_session()
+
+    async def test_timeout_write_unknown_read_retries(self):
+        core, factory, _ = make_core(call_timeout=0.05, list_timeout=0.05)
+        factory.delay = 0.3
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("post_message", {"body": "x"})
+        self.assertTrue(cm.exception.unknown_outcome)
+        self.assertEqual(len(factory.calls), 1)
+        await core.close_session()
+
+    async def test_list_read_count(self):
+        core, factory, _ = make_core()
+        out, total = await core.list_read_count("muse")
+        self.assertEqual(json.loads(out), [])
+        self.assertEqual(total, 2)
+        self.assertEqual(factory.inits, 1)
+        await core.close_session()
+
+    async def test_logs_have_no_body_or_secret(self):
+        logs = []
+        core, factory, _ = make_core(logs=logs)
+        await core.call("post_message",
+                        {"subject": "subj-marker", "body": "body-marker"})
+        joined = "\n".join(logs)
+        self.assertNotIn("body-marker", joined)
+        self.assertNotIn("subj-marker", joined)
+        self.assertNotIn("FAKESECRET", joined)
+        await core.close_session()
+
+    async def test_concurrent_calls_serialized_one_session(self):
+        core, factory, _ = make_core()
+        factory.delay = 0.02
+        outs = await asyncio.gather(
+            *[core.call("list_inbox", {"recipient": "muse"})
+              for _ in range(5)])
+        self.assertEqual(len(outs), 5)
+        self.assertEqual(factory.inits, 1)
+        await core.close_session()
+
+
+HELPER = r"""
+import asyncio, contextlib, json, os, sys, types
+sys.path.insert(0, {proto!r})
+import mailbox_cli as mc
+def _res(t):
+    return types.SimpleNamespace(content=[types.SimpleNamespace(text=t)])
+class S:
+    async def initialize(self): pass
+    async def call_tool(self, tool, args):
+        if tool == "ping": return _res("pong fake")
+        if tool == "list_inbox": return _res("[]")
+        return _res(json.dumps({{"status": "ok"}}))
+@contextlib.asynccontextmanager
+async def factory(url):
+    yield S()
+core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
+                     session_factory=factory)
+asyncio.run(mc.serve_daemon(core=core))
+"""
+
+
+class SocketTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name) / "rt"
+        proto = os.path.dirname(os.path.abspath(__file__))
+        self.spawn = [sys.executable, "-c", HELPER.format(proto=proto)]
+
+    def tearDown(self):
+        try:
+            mc._send_request({"op": "stop"}, d=self.d, timeout=5)
+        except Exception:
+            pass
+        for _ in range(50):
+            if not (self.d / "daemon.sock").exists():
+                break
+            import time as _t
+            _t.sleep(0.1)
+        self.tmp.cleanup()
+
+    def test_autostart_race_permissions_and_ssh_once(self):
+        results, errors = [], []
+
+        def worker():
+            try:
+                results.append(mc.ensure_daemon(d=self.d,
+                                                spawn_cmd=self.spawn))
+            except Exception as exc:  # noqa
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len({r["pid"] for r in results}), 1)
+        for _ in range(3):
+            resp = mc.daemon_request(
+                {"op": "call", "tool": "ping", "args": {}},
+                d=self.d, spawn_cmd=self.spawn)
+            self.assertEqual(resp["result"], "pong fake")
+        st = mc._daemon_status(self.d)
+        self.assertEqual(st["ssh_fetch_count"], 1)
+        self.assertEqual(st["session_inits"], 1)
+        self.assertEqual(st["transport"], "unix")
+        self.assertEqual(stat.S_IMODE(os.stat(self.d).st_mode), 0o700)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(self.d / "daemon.sock").st_mode), 0o600)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(self.d / "daemon.pid").st_mode), 0o600)
+
+    def test_stale_socket_recovery(self):
+        self.d.mkdir(parents=True)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(str(self.d / "daemon.sock"))
+        s.close()  # leaves stale socket file
+        st = mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+        self.assertTrue(st["ok"])
+        resp = mc.daemon_request(
+            {"op": "call", "tool": "ping", "args": {}},
+            d=self.d, spawn_cmd=self.spawn)
+        self.assertEqual(resp["result"], "pong fake")
+
+    def test_kill_and_auto_recovery(self):
+        st = mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+        os.kill(st["pid"], 9)
+        # socket file remains, daemon dead: next request restarts it
+        resp = mc.daemon_request(
+            {"op": "call", "tool": "ping", "args": {}},
+            d=self.d, spawn_cmd=self.spawn)
+        self.assertEqual(resp["result"], "pong fake")
+        st2 = mc._daemon_status(self.d)
+        self.assertNotEqual(st2["pid"], st["pid"])
+        self.assertEqual(st2["ssh_fetch_count"], 1)
+
+
+class RawTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_parse_sse_and_json(self):
+        sse = ('event: message\n'
+               'data: {"jsonrpc":"2.0","method":"notifications/x"}\n\n'
+               'event: message\n'
+               'data: {"jsonrpc":"2.0","id":7,"result":{"ok":1}}\n\n')
+        self.assertEqual(mc._parse_rpc_body(sse, 7)["result"], {"ok": 1})
+        self.assertIsNone(mc._parse_rpc_body(sse, 8))
+        js = '{"jsonrpc":"2.0","id":3,"result":{"ok":2}}'
+        self.assertEqual(mc._parse_rpc_body(js, 3)["result"], {"ok": 2})
+        self.assertIsNone(mc._parse_rpc_body("", 3))
+
+    async def test_write_404_never_replayed_read_404_retries(self):
+        # A 404 proves nothing about execution: a write meeting one
+        # is OUTCOME UNKNOWN after exactly one attempt; only an
+        # idempotent read may retry on a fresh session.
+        core, factory, _ = make_core()
+        orig = FakeSession.call_tool
+        state = {"n": 0}
+
+        async def flaky(self, tool, args):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise mc.McpHttp404Error("mcp HTTP 404")
+            return _res(json.dumps({"id": "x", "status": "posted"}))
+
+        FakeSession.call_tool = flaky
+        try:
+            with self.assertRaises(mc.DaemonCallError) as cm:
+                await core.call("post_message", {"body": "x"})
+        finally:
+            FakeSession.call_tool = orig
+        self.assertTrue(cm.exception.unknown_outcome)
+        self.assertFalse(cm.exception.session_terminated)
+        self.assertEqual(state["n"], 1)          # never replayed
+        self.assertEqual(factory.inits, 1)
+        await core.close_session()
+
+        core, factory, _ = make_core()
+        state = {"n": 0}
+        FakeSession.call_tool = flaky
+        try:
+            out = await core.call("ping", {})
+        finally:
+            FakeSession.call_tool = orig
+        self.assertEqual(json.loads(out)["status"], "posted")
+        self.assertEqual(state["n"], 2)          # read retried
+        self.assertEqual(factory.inits, 2)       # fresh session
+        await core.close_session()
+
+
+class DotBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def test_is_error_result_text(self):
+        res = types.SimpleNamespace(
+            isError=True,
+            content=[types.SimpleNamespace(text="tool failed")])
+        with self.assertRaises(mc.ToolError):
+            mc._result_text(res)
+        ok = types.SimpleNamespace(
+            isError=False,
+            content=[types.SimpleNamespace(text="fine")])
+        self.assertEqual(mc._result_text(ok), "fine")
+
+    async def test_sdk_is_error_write_no_retry_known_outcome(self):
+        core, factory, _ = make_core()
+        orig = FakeSession.call_tool
+        state = {"n": 0}
+
+        async def tool_err(self, tool, args):
+            state["n"] += 1
+            return types.SimpleNamespace(
+                isError=True,
+                content=[types.SimpleNamespace(text="rejected")])
+
+        FakeSession.call_tool = tool_err
+        try:
+            with self.assertRaises(mc.DaemonCallError) as cm:
+                await core.call("post_message", {"body": "x"})
+        finally:
+            FakeSession.call_tool = orig
+        self.assertTrue(cm.exception.tool_error)
+        self.assertFalse(cm.exception.unknown_outcome)
+        self.assertEqual(state["n"], 1)  # executed: never auto-retry
+        await core.close_session()
+
+    async def test_raw_is_error_raises_tool_error(self):
+        s = mc.RawMcpSession("https://example.invalid/mcp")
+
+        async def fake_rpc(method, params=None, notify=False):
+            return {"isError": True,
+                    "content": [{"type": "text", "text": "nope"}]}
+
+        s._rpc = fake_rpc
+        with self.assertRaises(mc.ToolError):
+            await s.call_tool("post_message", {})
+
+    async def test_404_any_body_one_post_unknown_no_replay(self):
+        # HTML, unrelated JSON, and session-mentioning JSON 404s are
+        # all the same: execution is not disproven, so a post is
+        # attempted exactly once and surfaces OUTCOME UNKNOWN.
+        import json as json_module
+        bodies = [
+            "<html><title>404</title>Invalid session</html>",
+            '{"error":"no such route"}',
+            '{"jsonrpc":"2.0","error":{"message":"Session not found"}}',
+            "Session terminated",
+        ]
+        for body in bodies:
+            with self.subTest(body=body[:30]):
+                posts = []
+
+                class Resp:
+                    def __init__(self, status, payload=b""):
+                        self.status_code = status
+                        self.headers = {}
+                        self._payload = payload
+
+                    async def aread(self):
+                        return self._payload
+
+                    async def aiter_lines(self):
+                        for line in self._payload.decode().splitlines():
+                            yield line
+
+                class Client:
+                    @contextlib.asynccontextmanager
+                    async def stream(self, method, url, json=None,
+                                     headers=None):
+                        rpc_method = (json or {}).get("method")
+                        if rpc_method == "initialize":
+                            yield Resp(200, json_module.dumps({
+                                "jsonrpc": "2.0", "id": json["id"],
+                                "result": {"protocolVersion":
+                                           "2025-03-26"}}).encode())
+                        elif rpc_method == "tools/call":
+                            posts.append(json["params"]["name"])
+                            yield Resp(404, body.encode())
+                        else:  # notifications/initialized
+                            yield Resp(202)
+
+                @contextlib.asynccontextmanager
+                async def factory(url):
+                    session = mc.RawMcpSession(url)
+                    session._client = Client()
+                    yield session
+
+                core = mc.DaemonCore(
+                    secret_provider=lambda: "FAKESECRET",
+                    session_factory=factory)
+                with self.assertRaises(mc.DaemonCallError) as cm:
+                    await core.call("post_message", {"body": "x"})
+                self.assertTrue(cm.exception.unknown_outcome)
+                self.assertEqual(posts, ["post_message"])  # one post
+                await core.close_session()
+
+    def test_truncated_or_malformed_daemon_reply_write_unknown(self):
+        # Daemon committed the write, then its reply was truncated /
+        # malformed: client must raise DaemonUnknownOutcome (which
+        # _run_call never falls back from), after exactly one send.
+        replies = [
+            b'{"ok":true,"result":"{\\"id\\":\\"x\\"}',   # truncated
+            b'{"ok":true,"result":"done"}',              # no newline
+            b'{"ok":true,"result":\n',                   # invalid JSON
+            b'["ok"]\n',                                 # not an envelope
+            b'{"result":"done"}\n',                      # no ok field
+            b'',                                         # closed, no reply
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply[:30]):
+                tmp = tempfile.TemporaryDirectory()
+                d = Path(tmp.name) / "rt"
+                d.mkdir(parents=True)
+                received = []
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(d / "daemon.sock"))
+                srv.listen(1)
+
+                def serve():
+                    conn, _ = srv.accept()
+                    with conn:
+                        data = b""
+                        while not data.endswith(b"\n"):
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                        received.append(data)  # write "committed" here
+                        if reply:
+                            conn.sendall(reply)
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                try:
+                    with self.assertRaises(mc.DaemonUnknownOutcome):
+                        mc._send_request(
+                            {"op": "call", "tool": "post_message",
+                             "args": {"body": "x"}},
+                            d=d, timeout=5)
+                finally:
+                    thread.join(5)
+                    srv.close()
+                    tmp.cleanup()
+                self.assertEqual(len(received), 1)  # sent once, no replay
+
+    def test_unknown_outcome_never_direct_fallback(self):
+        # _run_call falls back to direct only on DaemonUnavailable;
+        # a truncated-reply UnknownOutcome must propagate untouched.
+        orig_daemon, orig_direct = mc.call_via_daemon, mc.call
+        direct_calls = []
+
+        def boom(tool, args):
+            raise mc.DaemonUnknownOutcome("truncated reply")
+
+        async def direct(tool, args):
+            direct_calls.append(tool)
+            return "direct"
+
+        mc.call_via_daemon, mc.call = boom, direct
+        try:
+            with self.assertRaises(mc.DaemonUnknownOutcome):
+                mc._run_call("post_message", {"body": "x"}, direct=False)
+        finally:
+            mc.call_via_daemon, mc.call = orig_daemon, orig_direct
+        self.assertEqual(direct_calls, [])
+
+    def test_send_error_after_connect_write_unknown_read_unavailable(self):
+        orig_socket = mc.socket.socket
+
+        class BoomSocket:
+            def settimeout(self, t):
+                pass
+
+            def connect(self, path):
+                pass
+
+            def sendall(self, payload):
+                raise BrokenPipeError("boom")
+
+            def close(self):
+                pass
+
+        mc.socket.socket = lambda *a, **k: BoomSocket()
+        try:
+            with self.assertRaises(mc.DaemonUnknownOutcome):
+                mc._send_request(
+                    {"op": "call", "tool": "post_message", "args": {}},
+                    d="/nonexistent-rt")
+            with self.assertRaises(mc.DaemonUnavailable):
+                mc._send_request(
+                    {"op": "call", "tool": "ping", "args": {}},
+                    d="/nonexistent-rt")
+        finally:
+            mc.socket.socket = orig_socket
+
+
+class UnterminatedLineTests(unittest.TestCase):
+    def test_eof_without_newline_not_dispatched(self):
+        tmp = tempfile.TemporaryDirectory()
+        d = Path(tmp.name) / "rt"
+        proto = os.path.dirname(os.path.abspath(__file__))
+        spawn = [sys.executable, "-c", HELPER.format(proto=proto)]
+        try:
+            mc.ensure_daemon(d=d, spawn_cmd=spawn)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(str(d / "daemon.sock"))
+            # Complete JSON write request, but no trailing newline + EOF
+            s.sendall(json.dumps(
+                {"op": "call", "tool": "post_message",
+                 "args": {"body": "x"}}).encode())
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            s.close()
+            resp = json.loads(data)
+            self.assertFalse(resp["ok"])
+            self.assertIn("unterminated", resp["error"])
+            st = mc._daemon_status(d)
+            self.assertEqual(st["calls"], 0)  # never dispatched
+        finally:
+            try:
+                mc._send_request({"op": "stop"}, d=d, timeout=5)
+            except Exception:
+                pass
+            tmp.cleanup()
+
+
+class CompatTests(unittest.TestCase):
+    def test_uid_authorized(self):
+        self.assertTrue(mc._uid_authorized(os.getuid()))
+        self.assertFalse(mc._uid_authorized(os.getuid() + 12345))
+        self.assertFalse(mc._uid_authorized(None))
+
+    def test_list_args_legacy_and_new(self):
+        a = types.SimpleNamespace(recipient=" Muse ", all=False, limit=None,
+                                  offset=0, include_body=None, newest=False,
+                                  sender="", archive=False)
+        self.assertEqual(mc._list_args(a),
+                         {"recipient": "muse", "unread_only": True,
+                          "limit": 1000, "include_body": False,
+                          "newest_first": False})
+        self.assertTrue(mc._list_is_default(a))
+        a.all, a.limit, a.include_body, a.newest = True, 5, False, True
+        self.assertEqual(mc._list_args(a),
+                         {"recipient": "muse", "unread_only": False,
+                          "limit": 5, "include_body": False,
+                          "newest_first": True,
+                          "include_archive": True})
+        self.assertFalse(mc._list_is_default(a))
+
+    def test_sanitize(self):
+        s = mc._sanitize("GET https://mailbox.halotec.my.id/abc123/mcp "
+                         "failed abc123", "abc123")
+        self.assertNotIn("abc123", s)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

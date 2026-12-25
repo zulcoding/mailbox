@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+"""Muse-side CLI for the Muse<->Gemini mailbox MCP (halotec).
+
+Usage (from this folder, using .venv):
+  .venv/bin/python mailbox_cli.py ping
+  .venv/bin/python mailbox_cli.py list [--recipient muse] [--all]
+  .venv/bin/python mailbox_cli.py list --all --limit 5 --no-body --newest
+  .venv/bin/python mailbox_cli.py post --subject "..." --body-file report.md
+  .venv/bin/python mailbox_cli.py post --subject "..." --body "..."
+  .venv/bin/python mailbox_cli.py ack <message_id>
+  .venv/bin/python mailbox_cli.py daemon-status|daemon-start|daemon-stop|daemon-restart
+
+By default calls go through a persistent local daemon (auto-started on
+first use) that fetches the secret path from the server over SSH exactly
+once at startup, keeps it only in memory, and reuses one MCP session.
+CLI<->daemon is a Unix socket in a private runtime dir (no TCP).
+Rollback / bypass: --direct flag or MAILBOX_CLI_DIRECT=1 restores the
+old per-invocation SSH + initialize behaviour. The secret is never
+stored on disk, logged, or put in argv/env.
+"""
+import argparse, asyncio, contextlib, fcntl, json, os, re, socket
+import struct, subprocess, sys, time
+from pathlib import Path
+
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+# Bounded so a stalled MCP/network call cannot hang the 1-minute watcher
+# until its external SIGTERM (2026-12-18 17:05 hang). Env-tunable.
+MCP_TIMEOUT = float(os.environ.get("MAILBOX_CLI_TIMEOUT", "35"))
+LIST_TIMEOUT = float(os.environ.get("MAILBOX_CLI_LIST_TIMEOUT", "45"))
+SSH_TIMEOUT = float(os.environ.get("MAILBOX_CLI_SSH_TIMEOUT", "15"))
+READ_TOOLS = ("ping", "list_inbox", "get_message")
+MAX_LINE = 128 * 1024 * 1024
+_SPAWNED = []  # keep Popen refs: daemon is detached on purpose
+LOG_CAP = 1024 * 1024
+
+
+def _sanitize(text, secret_value=None):
+    """Strip anything that could carry the secret path from an error."""
+    s = str(text)
+    if secret_value:
+        s = s.replace(secret_value, "<redacted>")
+    s = re.sub(r"(mailbox\.halotec\.my\.id/)[^/\s'\"]+", r"\1<redacted>", s)
+    return s[:500]
+
+
+def fetch_secret() -> str:
+    """One SSH fetch of MAILBOX_PATH_SECRET; raises on failure."""
+    out = subprocess.run(
+        ["ssh", "-i", os.path.expanduser("~/.ssh/id_ed25519_halotec"),
+         "-o", "BatchMode=yes",
+         "-o", "ConnectTimeout=10",
+         "-o", "ControlMaster=auto",
+         "-o", "ControlPath=/tmp/mailbox-ssh-mux-%r@%h:%p",
+         "-o", "ControlPersist=600",
+         "-o", "StrictHostKeyChecking=yes",
+         "-o", "UserKnownHostsFile=" + os.path.expanduser("~/.ssh/known_hosts"),
+         "rizky@halotec.my.id",
+         "sed -n 's/^MAILBOX_PATH_SECRET=//p' ~/mailbox-mcp/mailbox.env"],
+        capture_output=True, text=True, timeout=SSH_TIMEOUT)
+    s = out.stdout.strip()
+    if not s:
+        raise RuntimeError("could not fetch mailbox secret via SSH: "
+                           + _sanitize(out.stderr.strip()))
+    return s
+
+
+def secret() -> str:  # legacy helper, exits like the original CLI
+    try:
+        return fetch_secret()
+    except Exception as exc:
+        sys.exit(_sanitize(exc))
+
+
+# ---------------------------------------------------------------- direct mode
+async def _call_once(tool, args):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
+    async with streamablehttp_client(url) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            res = await s.call_tool(tool, args)
+            return _result_text(res)
+
+
+async def call(tool, args):
+    # Retry only idempotent reads; post/ack are never auto-retried
+    # (a timed-out post may already have committed server-side).
+    attempts = 2 if tool in READ_TOOLS else 1
+    last = None
+    for attempt in range(attempts):
+        try:
+            return await asyncio.wait_for(_call_once(tool, args), MCP_TIMEOUT)
+        except Exception as exc:  # timeout / transport stall
+            last = exc
+            if attempt + 1 < attempts:
+                print(f"mailbox_cli: {tool} attempt {attempt + 1} failed "
+                      f"({type(exc).__name__}); retrying", file=sys.stderr)
+                await asyncio.sleep(2)
+    raise last
+
+
+async def list_with_read_count(recipient):
+    """Unread list; if empty, count read in the SAME session/secret fetch
+    instead of a second full SSH+initialize round-trip."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
+    async with streamablehttp_client(url) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            res = await s.call_tool("list_inbox",
+                  {"recipient": recipient, "unread_only": True,
+                   "include_body": False, "limit": 1000,
+                   "newest_first": True})
+            out = _result_text(res)
+            total = None
+            if json.loads(out) == []:
+                res2 = await s.call_tool("list_inbox",
+                      {"recipient": recipient, "unread_only": False,
+                       "include_body": False, "limit": 1000})
+                total = len(json.loads(_result_text(res2)))
+            return out, total
+
+
+async def list_retry(recipient):
+    last = None
+    for attempt in range(2):
+        try:
+            return await asyncio.wait_for(
+                list_with_read_count(recipient), LIST_TIMEOUT)
+        except Exception as exc:
+            last = exc
+            if attempt == 0:
+                print(f"mailbox_cli: list attempt 1 failed "
+                      f"({type(exc).__name__}); retrying", file=sys.stderr)
+                await asyncio.sleep(2)
+    raise last
+
+
+# ------------------------------------------------------------------- runtime
+def runtime_dir() -> Path:
+    env = os.environ.get("MAILBOX_DAEMON_DIR")
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return Path(xdg) / "mailbox-daemon"
+    return Path.home() / ".local" / "state" / "mailbox-daemon"
+
+
+def _ensure_runtime(d: Path) -> Path:
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+def _log(d: Path, msg: str):
+    """Minimal structured log; never bodies/subjects/secrets/args."""
+    try:
+        _ensure_runtime(d)
+        p = d / "daemon.log"
+        if p.exists() and p.stat().st_size > LOG_CAP:
+            os.replace(p, d / "daemon.log.1")
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}\n")
+    except Exception:
+        pass
+
+
+class DaemonUnavailable(Exception):
+    """Daemon not reachable / request never sent: safe to fall back."""
+
+
+class DaemonUnknownOutcome(Exception):
+    """Request was sent but no reply: post/ack may have committed."""
+
+
+class DaemonCallError(Exception):
+    def __init__(self, message, unknown_outcome=False,
+                 session_terminated=False, tool_error=False):
+        super().__init__(message)
+        self.unknown_outcome = unknown_outcome
+        self.session_terminated = session_terminated
+        self.tool_error = tool_error
+
+
+class ToolError(RuntimeError):
+    """MCP result.isError: tool executed and reported failure.
+
+    Outcome is known (failure), so writes are never auto-retried.
+    """
+
+
+# ---------------------------------------------------------------- daemon core
+@contextlib.asynccontextmanager
+async def _default_session_factory(url):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    async with streamablehttp_client(url) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            yield s
+
+
+class McpHttp404Error(RuntimeError):
+    """MCP endpoint returned HTTP 404 for an attempted request.
+
+    A 404 body (HTML, plain text, or JSON mentioning a session) is
+    not proof the request was rejected before dispatch: a proxy or
+    origin may have executed it and still answered 404. Callers must
+    treat a write that met a 404 as OUTCOME UNKNOWN and never replay
+    it; only idempotent reads may retry on a fresh session.
+    """
+
+
+# Back-compat alias; the old name implied non-execution, which a 404
+# does not prove.
+SessionTerminatedError = McpHttp404Error
+
+
+def _parse_rpc_body(text, want_id):
+    """Extract the JSON-RPC message with id==want_id from a JSON or
+    SSE (text/event-stream) response body. Returns dict or None."""
+    text = text.strip()
+    if not text:
+        return None
+    candidates = []
+    if text.startswith("{"):
+        candidates = [text]
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                candidates.append(line[5:].strip())
+    for cand in candidates:
+        try:
+            msg = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == want_id:
+            return msg
+    return None
+
+
+class _Text:
+    def __init__(self, text):
+        self.text = text
+
+
+class _Result:
+    def __init__(self, text, is_error=False):
+        self.content = [_Text(text)]
+        self.isError = is_error
+
+
+def _result_text(res):
+    """Text of an MCP tool result; raises ToolError on isError.
+
+    Works for the raw transport (_Result) and the SDK result object,
+    both of which expose .isError and .content[0].text.
+    """
+    text = ""
+    content = getattr(res, "content", None) or []
+    if content:
+        text = getattr(content[0], "text", "") or ""
+    if getattr(res, "isError", False):
+        raise ToolError(text or "mcp tool error (isError)")
+    return text
+
+
+class RawMcpSession:
+    """Minimal streamable-HTTP MCP client: initialize once, then
+    keep-alive JSON-RPC POSTs. Same initialize/call_tool surface the
+    daemon core uses; returns content[0].text like the SDK."""
+
+    def __init__(self, url):
+        self._url = url
+        self._client = None
+        self._session_id = None
+        self._protocol = "2025-03-26"
+        self._next_id = 0
+
+    async def __aenter__(self):
+        import httpx
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(30, read=300),
+            limits=httpx.Limits(max_connections=5,
+                                max_keepalive_connections=5,
+                                keepalive_expiry=300))
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.aclose()
+
+    async def aclose(self):
+        if self._client is None:
+            return
+        client, self._client = self._client, None
+        if self._session_id:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    client.delete(self._url, headers=self._headers()), 5)
+        with contextlib.suppress(Exception):
+            await client.aclose()
+
+    def _headers(self):
+        h = {"Accept": "application/json, text/event-stream",
+             "Content-Type": "application/json",
+             "MCP-Protocol-Version": self._protocol}
+        if self._session_id:
+            h["Mcp-Session-Id"] = self._session_id
+        return h
+
+    async def _rpc(self, method, params=None, notify=False):
+        self._next_id += 1
+        rid = None if notify else self._next_id
+        payload = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            payload["id"] = rid
+        if params is not None:
+            payload["params"] = params
+        async with self._client.stream(
+                "POST", self._url, json=payload,
+                headers=self._headers()) as resp:
+            sid = resp.headers.get("mcp-session-id")
+            if sid:
+                self._session_id = sid
+            if resp.status_code == 404:
+                # No body inspection can prove non-execution (an
+                # HTML/proxy/JSON "session" 404 may follow a commit),
+                # so every 404 is the same signal: the attempted
+                # request's outcome is unproven. DaemonCore retries
+                # reads only; writes surface OUTCOME UNKNOWN.
+                err_body = (await resp.aread()).decode(
+                    "utf-8", "replace")
+                raise McpHttp404Error(
+                    "mcp HTTP 404 (execution not disproven): "
+                    + _sanitize(err_body))
+            if notify:
+                await resp.aread()
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"mcp notify HTTP {resp.status_code}")
+                return None
+            body = ""
+            lines = resp.aiter_lines().__aiter__()
+            while True:
+                try:
+                    line = await lines.__anext__()
+                except StopAsyncIteration:
+                    break
+                body += line + "\n"
+                if _parse_rpc_body(body, rid) is not None:
+                    # Drain to EOF briefly so httpx can reuse the TLS
+                    # connection; abandoning the SSE stream here costs
+                    # a fresh proxy+TLS handshake (~0.7s) next call.
+                    try:
+                        while True:
+                            await asyncio.wait_for(
+                                lines.__anext__(), 0.3)
+                    except Exception:
+                        pass
+                    break
+            if resp.status_code >= 400:
+                raise RuntimeError(f"mcp HTTP {resp.status_code}: "
+                                   f"{_sanitize(body)}")
+        msg = _parse_rpc_body(body, rid)
+        if msg is None:
+            raise RuntimeError("mcp response missing matching id")
+        if "error" in msg:
+            err = msg["error"] or {}
+            raise RuntimeError(f"mcp error {err.get('code')}: "
+                               f"{_sanitize(err.get('message', ''))}")
+        return msg.get("result") or {}
+
+    async def initialize(self):
+        result = await self._rpc("initialize", {
+            "protocolVersion": self._protocol, "capabilities": {},
+            "clientInfo": {"name": "mailbox-daemon", "version": "1"}})
+        if result.get("protocolVersion"):
+            self._protocol = result["protocolVersion"]
+        await self._rpc("notifications/initialized", notify=True)
+        return result
+
+    async def call_tool(self, tool, args):
+        result = await self._rpc("tools/call",
+                                 {"name": tool, "arguments": args})
+        content = result.get("content") or []
+        text = None
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = item.get("text", "")
+                break
+        if text is None:
+            text = json.dumps(result)
+        if result.get("isError"):
+            raise ToolError(text or "mcp tool error (isError)")
+        return _Result(text)
+
+
+@contextlib.asynccontextmanager
+async def _raw_session_factory(url):
+    async with RawMcpSession(url) as s:
+        yield s
+
+
+class DaemonCore:
+    """One secret fetch, one reused MCP session, serialized calls."""
+
+    def __init__(self, secret_provider=fetch_secret, session_factory=None,
+                 log_fn=None, call_timeout=None, list_timeout=None):
+        self._secret_provider = secret_provider
+        if session_factory is not None:
+            self._session_factory = session_factory
+        elif os.environ.get("MAILBOX_DAEMON_SDK") == "1":
+            self._session_factory = _default_session_factory
+        else:
+            self._session_factory = _raw_session_factory
+        self._log = log_fn or (lambda msg: None)
+        self._call_timeout = MCP_TIMEOUT if call_timeout is None else call_timeout
+        self._list_timeout = LIST_TIMEOUT if list_timeout is None else list_timeout
+        self._secret = None
+        self.ssh_fetch_count = 0
+        self.session_inits = 0
+        self.reconnects = 0
+        self.calls = 0
+        self.started_at = time.time()
+        self._session = None
+        self._stack = None
+        self._lock = asyncio.Lock()
+        self._last_ok = 0.0
+        self.warmup_done = False
+
+    async def ensure_secret(self):
+        if self._secret is None:
+            self.ssh_fetch_count += 1
+            self._secret = await asyncio.to_thread(self._secret_provider)
+            self._log(f"ssh_fetch_ok count={self.ssh_fetch_count}")
+        return self._secret
+
+    async def ensure_session(self):
+        if self._session is not None:
+            return self._session
+        sec = await self.ensure_secret()
+        url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+        stack = contextlib.AsyncExitStack()
+        try:
+            session = await asyncio.wait_for(
+                stack.enter_async_context(self._session_factory(url)),
+                self._call_timeout)
+            await asyncio.wait_for(session.initialize(), self._call_timeout)
+        except Exception:
+            await stack.aclose()
+            raise
+        self._stack, self._session = stack, session
+        self.session_inits += 1
+        self._last_ok = time.time()
+        self._log(f"session_init ok inits={self.session_inits}")
+        return session
+
+    async def close_session(self):
+        self._session = None
+        if self._stack is not None:
+            stack, self._stack = self._stack, None
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(stack.aclose(), 10)
+
+    def _timeout_for(self, tool):
+        return self._list_timeout if tool == "list_inbox" else self._call_timeout
+
+    async def _call_raw(self, tool, args):
+        """Caller holds the lock. Raises DaemonCallError with sent flag."""
+        try:
+            session = await self.ensure_session()
+        except Exception as exc:
+            raise DaemonCallError(
+                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                unknown_outcome=False)
+        try:
+            res = await asyncio.wait_for(
+                session.call_tool(tool, args), self._timeout_for(tool))
+            text = _result_text(res)  # SDK path: isError -> ToolError
+        except ToolError as exc:
+            # Tool executed and reported failure: known outcome,
+            # never auto-retry a write.
+            raise DaemonCallError(
+                f"tool error: {_sanitize(exc, self._secret)}",
+                unknown_outcome=False, tool_error=True)
+        except McpHttp404Error as exc:
+            # 404 after an attempted call proves nothing about
+            # execution. Reads may retry on a fresh session; a write
+            # is OUTCOME UNKNOWN and must never be replayed.
+            is_read = tool in READ_TOOLS
+            raise DaemonCallError(str(exc), unknown_outcome=not is_read,
+                                  session_terminated=is_read)
+        except Exception as exc:
+            raise DaemonCallError(
+                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                unknown_outcome=tool not in READ_TOOLS)
+        self.calls += 1
+        self._last_ok = time.time()
+        return text
+
+    async def call(self, tool, args):
+        async with self._lock:
+            # A write after long idle first probes with a safe read so a
+            # dead session is replaced before the write is ever sent.
+            if (tool not in READ_TOOLS and self._session is not None
+                    and time.time() - self._last_ok > 120):
+                try:
+                    await self._call_raw("ping", {})
+                except DaemonCallError:
+                    await self.close_session()
+                    self.reconnects += 1
+            attempts = 2  # 2nd attempt is for idempotent reads only
+            for attempt in range(attempts):
+                t0 = time.time()
+                try:
+                    out = await self._call_raw(tool, args)
+                    self._log(f"call tool={tool} ok "
+                              f"ms={int((time.time()-t0)*1000)}")
+                    return out
+                except DaemonCallError as exc:
+                    self._log(f"call tool={tool} error "
+                              f"unknown={exc.unknown_outcome} "
+                              f"ms={int((time.time()-t0)*1000)}")
+                    await self.close_session()
+                    # Never replay a write: no error signal (404
+                    # included) proves it did not commit.
+                    retryable = (not exc.tool_error
+                                 and tool in READ_TOOLS)
+                    if retryable and attempt + 1 < attempts:
+                        self.reconnects += 1
+                        continue
+                    raise
+
+    async def list_read_count(self, recipient):
+        async with self._lock:
+            for attempt in range(2):
+                try:
+                    out = await self._call_raw(
+                        "list_inbox",
+                        {"recipient": recipient, "unread_only": True,
+                   "include_body": False, "limit": 1000,
+                   "newest_first": True})
+                    total = None
+                    if json.loads(out) == []:
+                        out2 = await self._call_raw(
+                            "list_inbox",
+                            {"recipient": recipient, "unread_only": False,
+                       "include_body": False, "limit": 1000})
+                        total = len(json.loads(out2))
+                    self._log("call tool=list_read_count ok")
+                    return out, total
+                except DaemonCallError:
+                    await self.close_session()
+                    if attempt == 0:
+                        self.reconnects += 1
+                        continue
+                    raise
+
+    def status(self):
+        return {"ok": True, "pid": os.getpid(),
+                "uptime_s": round(time.time() - self.started_at, 1),
+                "ssh_fetch_count": self.ssh_fetch_count,
+                "session_connected": self._session is not None,
+                "session_inits": self.session_inits,
+                "reconnects": self.reconnects, "calls": self.calls,
+                "transport": "unix",
+                "warmup_done": self.warmup_done}
+
+
+def _uid_authorized(uid) -> bool:
+    return uid is not None and uid == os.getuid()
+
+
+def _peer_uid(sock):
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    try:
+        data = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                               struct.calcsize("iII"))
+        _pid, uid, _gid = struct.unpack("iII", data)
+        return uid
+    except Exception:
+        return None
+
+
+async def serve_daemon(d=None, core=None):
+    d = _ensure_runtime(Path(d) if d else runtime_dir())
+    sock_path = d / "daemon.sock"
+    core = core or DaemonCore(log_fn=lambda m: _log(d, m))
+    stop_event = asyncio.Event()
+
+    async def handle(reader, writer):
+        try:
+            peer = writer.get_extra_info("socket")
+            uid = _peer_uid(peer) if peer is not None else None
+            if uid is not None and not _uid_authorized(uid):
+                writer.write(b'{"ok":false,"error":"forbidden"}\n')
+                await writer.drain()
+                return
+            line = await asyncio.wait_for(reader.readline(), 120)
+            if not line:
+                return
+            if not line.endswith(b"\n"):
+                # EOF without trailing newline: a complete-looking
+                # JSON body here may be a truncated send. Never
+                # parse/dispatch it (write outcome must stay provable).
+                writer.write(b'{"ok":false,"error":"unterminated '
+                             b'request line","unknown_outcome":false}\n')
+                await writer.drain()
+                return
+            req = json.loads(line)
+            op = req.get("op")
+            if op == "status":
+                resp = core.status()
+            elif op == "stop":
+                resp = {"ok": True, "stopping": True}
+                writer.write((json.dumps(resp) + "\n").encode())
+                await writer.drain()
+                stop_event.set()
+                return
+            elif op == "call":
+                try:
+                    result = await core.call(req["tool"], req.get("args") or {})
+                    resp = {"ok": True, "result": result}
+                except DaemonCallError as exc:
+                    resp = {"ok": False, "error": str(exc),
+                            "unknown_outcome": exc.unknown_outcome}
+            elif op == "list_read_count":
+                try:
+                    out, total = await core.list_read_count(req["recipient"])
+                    resp = {"ok": True, "result": out, "total": total}
+                except DaemonCallError as exc:
+                    resp = {"ok": False, "error": str(exc),
+                            "unknown_outcome": False}
+            else:
+                resp = {"ok": False, "error": "unknown op"}
+            writer.write((json.dumps(resp) + "\n").encode())
+            await writer.drain()
+        except Exception as exc:
+            _log(d, f"handle error {type(exc).__name__}")
+            with contextlib.suppress(Exception):
+                writer.write((json.dumps(
+                    {"ok": False,
+                     "error": f"{type(exc).__name__}: {_sanitize(exc)}",
+                     "unknown_outcome": True}) + "\n").encode())
+                await writer.drain()
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    if sock_path.exists():
+        # Refuse to steal a live daemon's socket; clear a stale one.
+        try:
+            _send_request({"op": "status"}, d=d, timeout=2)
+            _log(d, "start refused: daemon already running")
+            return 0
+        except DaemonUnavailable:
+            sock_path.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(handle, path=str(sock_path),
+                                             limit=MAX_LINE)
+    os.chmod(sock_path, 0o600)
+    sock_inode = sock_path.stat().st_ino
+    pid_path = d / "daemon.pid"
+    fd = os.open(pid_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(str(os.getpid()))
+    _log(d, f"daemon start pid={os.getpid()}")
+    # SSH secret fetch once at startup + warm session (best effort: a
+    # failed warm-up is retried on first call, secret stays cached).
+    try:
+        async with core._lock:
+            await core.ensure_session()
+    except Exception as exc:
+        _log(d, f"warmup failed {type(exc).__name__} "
+                f"ssh_fetch_count={core.ssh_fetch_count}")
+    finally:
+        core.warmup_done = True
+    try:
+        await stop_event.wait()
+    finally:
+        server.close()
+        with contextlib.suppress(Exception):
+            await server.wait_closed()
+        async with core._lock:  # let any in-flight call finish first
+            await core.close_session()
+        # A successor daemon may already own the socket/pid paths;
+        # never unlink theirs (stop/start race).
+        with contextlib.suppress(Exception):
+            if sock_path.stat().st_ino == sock_inode:
+                sock_path.unlink(missing_ok=True)
+        with contextlib.suppress(Exception):
+            if pid_path.read_text().strip() == str(os.getpid()):
+                pid_path.unlink(missing_ok=True)
+        _log(d, "daemon stop")
+    return 0
+
+
+# -------------------------------------------------------------------- client
+def _send_request(req, d=None, timeout=90):
+    d = Path(d) if d else runtime_dir()
+    sock_path = d / "daemon.sock"
+    payload = (json.dumps(req) + "\n").encode()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_path))
+    except OSError as exc:
+        s.close()
+        raise DaemonUnavailable(f"daemon connect failed: {exc}")
+    try:
+        s.sendall(payload)
+    except OSError as exc:
+        s.close()
+        # Post-connect send error: bytes may have reached the daemon
+        # (sendall can fail after a partial/complete write). For a
+        # write tool the outcome is UNKNOWN and direct fallback is
+        # forbidden; reads/status may safely fall back.
+        if req.get("op") == "call" and req.get("tool") not in READ_TOOLS:
+            raise DaemonUnknownOutcome(
+                f"daemon send failed after connect ({exc}); "
+                "write outcome unknown")
+        raise DaemonUnavailable(f"daemon send failed: {exc}")
+    try:
+        with s.makefile("rb") as f:
+            line = f.readline()
+    except (OSError, socket.timeout) as exc:
+        raise DaemonUnknownOutcome(
+            f"daemon reply lost ({type(exc).__name__}); outcome unknown")
+    finally:
+        s.close()
+    if not line:
+        raise DaemonUnknownOutcome("daemon closed without reply; "
+                                   "outcome unknown")
+    # A truncated/malformed reply after the request was sent proves
+    # nothing: the daemon may have committed a write and died (or
+    # been cut off) mid-reply. Require a newline-terminated, valid
+    # JSON envelope; anything else is OUTCOME UNKNOWN, never a
+    # parse error that could fall back to a direct replay.
+    if not line.endswith(b"\n"):
+        raise DaemonUnknownOutcome(
+            "daemon reply truncated (no trailing newline); "
+            "outcome unknown")
+    try:
+        resp = json.loads(line)
+    except Exception:
+        raise DaemonUnknownOutcome(
+            "daemon reply malformed (not valid JSON); "
+            "outcome unknown")
+    if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+        raise DaemonUnknownOutcome(
+            "daemon reply malformed (no ok envelope); "
+            "outcome unknown")
+    return resp
+
+
+def _daemon_status(d=None, timeout=3):
+    return _send_request({"op": "status"}, d=d, timeout=timeout)
+
+
+def ensure_daemon(d=None, spawn_cmd=None, timeout=60):
+    """Auto-start race-safely; returns status dict."""
+    d = _ensure_runtime(Path(d) if d else runtime_dir())
+    try:
+        return _daemon_status(d)
+    except (DaemonUnavailable, DaemonUnknownOutcome):
+        pass
+    lock_fd = os.open(d / "daemon.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                try:
+                    return _daemon_status(d)
+                except (DaemonUnavailable, DaemonUnknownOutcome):
+                    if time.time() > deadline:
+                        raise DaemonUnavailable("daemon start lock timeout")
+                    time.sleep(0.1)
+        try:
+            return _daemon_status(d)  # another CLI won the race
+        except (DaemonUnavailable, DaemonUnknownOutcome):
+            pass
+        (d / "daemon.sock").unlink(missing_ok=True)  # stale socket
+        cmd = spawn_cmd or [sys.executable,
+                            os.path.abspath(__file__), "_daemon"]
+        env = dict(os.environ)
+        env["MAILBOX_DAEMON_DIR"] = str(d)
+        err = open(d / "daemon.stderr.log", "ab", buffering=0)
+        os.chmod(d / "daemon.stderr.log", 0o600)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=err,
+                                stderr=err, start_new_session=True,
+                                close_fds=True, env=env,
+                                cwd=os.path.dirname(os.path.abspath(__file__)))
+        err.close()
+        _SPAWNED.append(proc)
+        spawn_at = time.time()
+        respawned = False
+        while time.time() < deadline:
+            try:
+                st = _daemon_status(d)
+                if st.get("warmup_done", True):
+                    return st
+            except (DaemonUnavailable, DaemonUnknownOutcome):
+                if proc.poll() is not None:
+                    raise DaemonUnavailable(
+                        f"daemon exited early rc={proc.returncode}; "
+                        f"see {d}/daemon.stderr.log")
+                if (not respawned and time.time() - spawn_at > 15
+                        and not (d / "daemon.sock").exists()):
+                    # Socket vanished under a live daemon (stop race in
+                    # an older daemon): spawn one replacement to rebind.
+                    respawned = True
+                    err = open(d / "daemon.stderr.log", "ab", buffering=0)
+                    proc = subprocess.Popen(
+                        cmd, stdin=subprocess.DEVNULL, stdout=err,
+                        stderr=err, start_new_session=True, close_fds=True,
+                        env=env,
+                        cwd=os.path.dirname(os.path.abspath(__file__)))
+                    err.close()
+                    _SPAWNED.append(proc)
+                    spawn_at = time.time()
+                time.sleep(0.1)
+        raise DaemonUnavailable("daemon start timeout")
+    finally:
+        with contextlib.suppress(Exception):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def daemon_request(req, d=None, spawn_cmd=None):
+    """Send one request, auto-starting / recovering the daemon once for
+    reads. Writes are never resent once sent."""
+    tool = req.get("tool")
+    is_read = req.get("op") == "list_read_count" or tool in READ_TOOLS
+    wait = max(90.0, LIST_TIMEOUT * 3)
+    ensure_daemon(d=d, spawn_cmd=spawn_cmd)
+    try:
+        return _send_request(req, d=d, timeout=wait)
+    except DaemonUnknownOutcome:
+        if not is_read:
+            raise
+        # Read reply lost (daemon died?): restart once and retry read.
+        ensure_daemon(d=d, spawn_cmd=spawn_cmd)
+        return _send_request(req, d=d, timeout=wait)
+
+
+def _daemon_result(resp):
+    if resp.get("ok"):
+        return resp
+    msg = _sanitize(resp.get("error", "daemon error"))
+    if resp.get("unknown_outcome"):
+        msg += ("; OUTCOME UNKNOWN - the write may have committed, "
+                "do not retry blindly; verify with list first")
+    raise RuntimeError(msg)
+
+
+def call_via_daemon(tool, args):
+    return _daemon_result(
+        daemon_request({"op": "call", "tool": tool, "args": args}))["result"]
+
+
+def list_via_daemon(recipient):
+    resp = _daemon_result(daemon_request(
+        {"op": "list_read_count", "recipient": recipient}))
+    return resp["result"], resp.get("total")
+
+
+# ----------------------------------------------------------------------- CLI
+def _list_args(a):
+    # R13: CLI always sends explicit new-style params (never the
+    # old-schema newest20-preview path) and defaults to metadata;
+    # bodies only via --include-body or `get <id>`.
+    args = {"recipient": a.recipient.strip().lower(),
+            "unread_only": not a.all,
+            "limit": a.limit if a.limit is not None else 1000,
+            "include_body": bool(a.include_body),
+            "newest_first": bool(a.newest)}
+    if a.offset:
+        args["offset"] = a.offset
+    if a.sender:
+        args["sender"] = a.sender.strip().lower()
+    if getattr(a, "archive", False) or a.all:
+        args["include_archive"] = True
+    return args
+
+
+def _list_is_default(a):
+    return (not a.all and a.limit is None and not a.offset
+            and not getattr(a, "archive", False)
+            and a.include_body is None and not a.newest and not a.sender)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--direct", action="store_true",
+                   help="bypass daemon (old SSH-per-call behaviour)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{ping,list,get,post,ack,daemon-status,daemon-start,daemon-stop,daemon-restart}")
+    sub.add_parser("ping")
+    lp = sub.add_parser("list")
+    lp.add_argument("--recipient", default="muse")
+    lp.add_argument("--all", action="store_true")
+    lp.add_argument("--limit", type=int, default=None)
+    lp.add_argument("--archive", action="store_true",
+                    help="include archived history (with --all)")
+    lp.add_argument("--offset", type=int, default=0)
+    lp.add_argument("--include-body", dest="include_body",
+                    action="store_true", default=None)
+    lp.add_argument("--no-body", dest="include_body", action="store_false")
+    lp.add_argument("--newest", action="store_true")
+    lp.add_argument("--sender", default="")
+    pp = sub.add_parser("post")
+    pp.add_argument("--sender", default="muse")
+    pp.add_argument("--recipient", default="gemini")
+    pp.add_argument("--subject", required=True)
+    pp.add_argument("--body")
+    pp.add_argument("--body-file")
+    gp = sub.add_parser("get", help="fetch one full message by id "
+                        "(no ack side effect)")
+    gp.add_argument("message_id")
+    ap = sub.add_parser("ack")
+    ap.add_argument("message_id")
+    sub.add_parser("daemon-status")
+    sub.add_parser("daemon-start")
+    sub.add_parser("daemon-stop")
+    sub.add_parser("daemon-restart")
+    sub.add_parser("_daemon")
+    with contextlib.suppress(Exception):  # hide internal cmd from help
+        sub._choices_actions = [c for c in sub._choices_actions
+                                if c.dest != "_daemon"]
+    a = p.parse_args(argv)
+
+    if a.cmd == "_daemon":
+        return asyncio.run(serve_daemon())
+
+    direct = a.direct or os.environ.get("MAILBOX_CLI_DIRECT") == "1"
+    try:
+        if a.cmd.startswith("daemon-"):
+            return _daemon_admin(a.cmd)
+        if a.cmd == "ping":
+            print(_run_call("ping", {}, direct))
+        elif a.cmd == "list":
+            recipient = a.recipient.strip().lower()
+            if _list_is_default(a):
+                out, total = _run_list_default(recipient, direct)
+                print(out)
+                if total:
+                    print(f"note: 0 unread, but {total} read message(s) for "
+                          f"{recipient!r} exist; use --all to see them",
+                          file=sys.stderr)
+            else:
+                print(_run_call("list_inbox", _list_args(a), direct))
+        elif a.cmd == "post":
+            body = a.body or open(a.body_file).read()
+            print(_run_call("post_message",
+                  {"sender": a.sender.strip().lower(),
+                   "recipient": a.recipient.strip().lower(),
+                   "subject": a.subject, "body": body}, direct))
+        elif a.cmd == "get":
+            print(_run_call("get_message",
+                            {"message_id": a.message_id}, direct))
+        elif a.cmd == "ack":
+            print(_run_call("ack_message",
+                            {"message_id": a.message_id}, direct))
+    except DaemonUnknownOutcome as exc:
+        print(f"mailbox_cli: {_sanitize(exc)}; OUTCOME UNKNOWN - the "
+              f"write may have committed, do not retry blindly; "
+              f"verify with list first", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"mailbox_cli: {_sanitize(exc)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_call(tool, args, direct):
+    if direct:
+        return asyncio.run(call(tool, args))
+    try:
+        return call_via_daemon(tool, args)
+    except DaemonUnavailable as exc:
+        # Request never reached a daemon: safe direct fallback.
+        print(f"mailbox_cli: daemon unavailable ({_sanitize(exc)}); "
+              f"falling back to direct", file=sys.stderr)
+        return asyncio.run(call(tool, args))
+
+
+def _run_list_default(recipient, direct):
+    if direct:
+        return asyncio.run(list_retry(recipient))
+    try:
+        return list_via_daemon(recipient)
+    except DaemonUnavailable as exc:
+        print(f"mailbox_cli: daemon unavailable ({_sanitize(exc)}); "
+              f"falling back to direct", file=sys.stderr)
+        return asyncio.run(list_retry(recipient))
+
+
+def _daemon_admin(cmd):
+    d = runtime_dir()
+    if cmd == "daemon-status":
+        try:
+            st = _daemon_status(d)
+            st["socket"] = str(d / "daemon.sock")
+            print(json.dumps(st))
+            return 0
+        except (DaemonUnavailable, DaemonUnknownOutcome):
+            print(json.dumps({"ok": False, "running": False,
+                              "socket": str(d / "daemon.sock")}))
+            return 1
+    if cmd == "daemon-start":
+        st = ensure_daemon(d)
+        st["socket"] = str(d / "daemon.sock")
+        print(json.dumps(st))
+        return 0
+    if cmd in ("daemon-stop", "daemon-restart"):
+        try:
+            _send_request({"op": "stop"}, d=d, timeout=10)
+            for _ in range(150):
+                try:
+                    _daemon_status(d, timeout=1)
+                    time.sleep(0.1)
+                except (DaemonUnavailable, DaemonUnknownOutcome):
+                    break
+        except (DaemonUnavailable, DaemonUnknownOutcome):
+            pass
+        if cmd == "daemon-stop":
+            print(json.dumps({"ok": True, "stopped": True}))
+            return 0
+        st = ensure_daemon(d)
+        st["socket"] = str(d / "daemon.sock")
+        print(json.dumps(st))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
