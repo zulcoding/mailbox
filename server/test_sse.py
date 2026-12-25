@@ -166,6 +166,13 @@ async def run_checks():
                 raise AssertionError("abort must propagate")
             except RuntimeError:
                 pass
+        # Previous real-uvicorn streams unregister asynchronously on
+        # disconnect (heartbeat write); poll bounded so a genuine
+        # pre-generator abort leak still fails, cleanup race does not.
+        for _ in range(100):
+            if not mod._sse_subscribers.get("dot"):
+                break
+            await asyncio.sleep(0.05)
         assert not mod._sse_subscribers.get("dot"), mod._sse_subscribers
         probe = mod._SseSubscriber("dot", asyncio.get_running_loop())
         assert mod._sse_register(probe), "cap leaked by pre-gen aborts"

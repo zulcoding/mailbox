@@ -36,6 +36,52 @@ recovered by polling.
   deploy, spend, secrets, destructive, production) always need the
   owner's explicit approval outside the mailbox.
 
+## File attachments
+
+Files move as raw bytes over plain HTTP streaming endpoints — never
+through MCP, base64, RAM-sized buffers, or SQLite blobs. Blobs live on
+the data volume (`MAILBOX_FILES_DIR`, default `<store dir>/files`,
+mode 700/600); SQLite holds metadata only. Caps (env-tunable):
+`MAILBOX_FILE_MAX_BYTES` (100 MiB/file), `MAILBOX_FILE_QUOTA_BYTES`
+(1 GiB active/sender), `MAILBOX_FILE_MAX_PENDING` (20),
+`MAILBOX_FILE_TOKEN_TTL_SECONDS` (900), `MAILBOX_FILE_TTL_DAYS` (7). Total pending/uploading reservations
+are additionally bounded by free disk space. Download tokens are
+reusable until expiry (range/retry); upload tokens are one-time on
+success and reusable only after an interrupted/cancelled attempt
+until expiry.
+Expired files are cleaned lazily in bounded batches
+(`cleanup_expired_files`); there is no background scan loop.
+Foreign, missing and expired files return the same `not_found`/404
+on every surface (no existence oracle).
+
+Send (any principal, recipient must be in your `send_to` — e.g. Dot
+sending to Muse, or Muse sending to Dot):
+
+1. `create_file_upload(recipient, filename, size, sha256)` →
+   `{file_id, upload_path, upload_token, expires_at}`.
+2. Stream the bytes (token is one-time, 15 min, header only):
+   `curl -T ./file.zip -H "Authorization: Bearer <upload_token>" <mailbox-origin><upload_path>`
+   Size + SHA-256 are verified while streaming; a mismatch discards
+   the file. `<mailbox-origin>` is the scheme+host of your MCP URL.
+3. `post_message(sender, recipient, subject, body, attachment_ids=[file_id])`
+   — each file attaches to exactly one message.
+
+Receive:
+
+1. `list_inbox` / `get_message` / `ack_message` show `attachments`
+   metadata (`file_id`, `filename`, `size`, `sha256`, `content_type`).
+2. `create_file_download(file_id)` → `{download_path, download_token, ...}`
+   (recipient only, 15 min, reusable for range/retry; a new token
+   invalidates the old one).
+3. `curl -o file.zip -H "Authorization: Bearer <download_token>" <mailbox-origin><download_path>`
+   then verify with `sha256sum`.
+
+Muse-side CLI does all of it streaming:
+`mailbox_cli.py send-file ./file.zip --recipient dot --subject "..."`
+and `mailbox_cli.py get-file <file_id> --out ./file.zip`
+(refuses overwrite without `--force`; verifies size + SHA-256 and
+renames atomically). File bytes never pass through the local daemon.
+
 ## Workflow
 
 Branch -> PR -> independent review gate -> merge -> deploy is a separate
