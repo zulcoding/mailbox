@@ -706,6 +706,60 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(sub.run(stop), 5)
         return sub, attempts, waits
 
+    async def test_quiet_reconnect_marks_latest_catchup(self):
+        # P3 PR5: reconnect with NO following message must still
+        # flip latest.json catchup_needed, preserving last record.
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            lines_m1 = [
+                "event: ready", 'data: {"recipient": "muse"}', "",
+                ": heartbeat",
+                "event: message",
+                'data: {"message_id": "m1", "recipient": "muse", '
+                '"sender": "varza", "created_at": "t"}', "",
+            ]
+            lines_quiet = [
+                "event: ready", 'data: {"recipient": "muse"}', "",
+                ": heartbeat",
+            ]
+            sub, attempts, waits = await self._run_scripted(
+                td, [(200, lines_m1), (200, lines_quiet)],
+                stop_after_waits=2)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(sub.events_seen, 1)
+            self.assertTrue(sub.status()["sse_catchup_needed"])
+            latest = json.loads((Path(td) / "latest.json").read_text())
+            self.assertEqual(latest["message_id"], "m1")
+            self.assertEqual(latest["sender"], "varza")
+            self.assertTrue(latest["catchup_needed"])
+            self.assertGreaterEqual(latest["sse_reconnects"], 1)
+            self.assertIn("reconnected_at", latest)
+            self.assertNotIn("FAKESECRET", json.dumps(latest))
+            events = (Path(td) / "events.jsonl").read_text().splitlines()
+            self.assertEqual(len(events), 1)  # marker is not an event
+            mode = (Path(td) / "latest.json").stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    async def test_quiet_reconnect_marker_without_prior_latest(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            lines_quiet = [
+                "event: ready", 'data: {"recipient": "muse"}', "",
+                ": heartbeat",
+            ]
+            sub, attempts, waits = await self._run_scripted(
+                td, [(500, []), (200, lines_quiet)],
+                stop_after_waits=2)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(sub.events_seen, 0)
+            latest = json.loads((Path(td) / "latest.json").read_text())
+            self.assertIsNone(latest["message_id"])
+            self.assertEqual(latest["recipient"], "muse")
+            self.assertTrue(latest["catchup_needed"])
+            self.assertIn("reconnected_at", latest)
+            self.assertNotIn("FAKESECRET", json.dumps(latest))
+            self.assertFalse((Path(td) / "events.jsonl").exists())
+
     async def test_auth_401_403_terminal_never_secret_url_fallback(self):
         import tempfile
         for status in (401, 403):
