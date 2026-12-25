@@ -24,8 +24,8 @@ old per-invocation SSH + initialize behaviour. Secrets are never
 stored on disk, logged, or put in argv (the SSE env override above is
 the one deliberate exception, operator-supplied).
 """
-import argparse, asyncio, contextlib, fcntl, json, os, re, socket
-import struct, subprocess, sys, time
+import argparse, asyncio, contextlib, fcntl, hashlib, json, os, re, socket
+import struct, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
@@ -1288,6 +1288,125 @@ def list_via_daemon(recipient):
     return resp["result"], resp.get("total")
 
 
+# ------------------------------------------------------------- file transfer
+# Bytes stream directly between this CLI process and the mailbox HTTP
+# file endpoints; the daemon/MCP only ever see metadata + tokens.
+# Tokens are held in memory only, never printed or logged.
+FILE_TIMEOUT = float(os.environ.get("MAILBOX_FILE_TIMEOUT", "600"))
+
+def _base_url():
+    return os.environ.get(
+        "MAILBOX_BASE_URL", "https://mailbox.halotec.my.id").rstrip("/")
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _http_stream(method, path, token, *, body_file=None, size=None):
+    req = urllib.request.Request(
+        _base_url() + path, method=method,
+        data=body_file,
+        headers={"Authorization": "Bearer " + token,
+                 **({"Content-Length": str(size)}
+                    if size is not None else {})})
+    return urllib.request.urlopen(req, timeout=FILE_TIMEOUT)
+
+def send_file(a, direct):
+    path = Path(a.path)
+    size = path.stat().st_size
+    sha = _sha256_file(path)
+    created = json.loads(_run_call("create_file_upload", {
+        "recipient": a.recipient.strip().lower(),
+        "filename": a.filename or path.name, "size": size,
+        "sha256": sha}, direct))
+    if created.get("status") != "pending":
+        raise RuntimeError("create_file_upload: "
+                           + json.dumps({k: v for k, v in created.items()
+                                         if "token" not in k}))
+    with open(path, "rb") as fh:
+        with _http_stream("PUT", created["upload_path"],
+                          created["upload_token"], body_file=fh,
+                          size=size) as resp:
+            uploaded = json.loads(resp.read().decode())
+    if uploaded.get("status") != "ready" or uploaded.get("sha256") != sha:
+        raise RuntimeError("upload did not verify ready")
+    if a.body:
+        body = a.body
+    elif a.body_file:
+        with open(a.body_file) as fh:
+            body = fh.read(1024 * 1024 + 1)
+        if len(body) > 1024 * 1024:
+            raise RuntimeError(
+                f"body file too large; file uploaded ready as "
+                f"{created['file_id']} (attach manually before expiry)")
+    else:
+        body = (f"File attached: {created['filename']} "
+                f"({size} bytes, sha256 {sha})")
+    try:
+        posted = json.loads(_run_call("post_message", {
+            "sender": a.sender.strip().lower(),
+            "recipient": a.recipient.strip().lower(),
+            "subject": a.subject, "body": body,
+            "attachment_ids": [created["file_id"]]}, direct))
+    except Exception as exc:
+        # Upload is ready but unattached until TTL expiry; surface
+        # the file_id (never the token) so it can be attached by a
+        # manual post_message instead of becoming a silent orphan.
+        raise RuntimeError(
+            f"post_message failed after upload; file_id="
+            f"{created['file_id']} ready unattached: "
+            f"{_sanitize(exc)}") from exc
+    if posted.get("status") not in ("posted", "deduped"):
+        raise RuntimeError(
+            f"post_message rejected; file_id={created['file_id']} "
+            f"ready unattached: {json.dumps(posted)[:200]}")
+    print(json.dumps({**posted, "file_id": created["file_id"],
+                      "filename": created["filename"], "size": size,
+                      "sha256": sha}))
+    return 0
+
+def get_file(a, direct):
+    out = Path(a.out)
+    if out.exists() and not a.force:
+        raise RuntimeError(f"{out} exists; pass --force to overwrite")
+    created = json.loads(_run_call(
+        "create_file_download", {"file_id": a.file_id}, direct))
+    if created.get("status") != "ready":
+        raise RuntimeError("create_file_download: not_found")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=out.name + ".",
+                               suffix=".part")
+    total, h = 0, hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as fh, _http_stream(
+                "GET", created["download_path"],
+                created["download_token"]) as resp:
+            for chunk in iter(lambda: resp.read(256 * 1024), b""):
+                total += len(chunk)
+                if total > created["size"]:
+                    # Hard cap while streaming: a wrong/compromised
+                    # endpoint must not fill the disk before the
+                    # final size check runs.
+                    raise RuntimeError(
+                        "download exceeds declared size; discarded")
+                h.update(chunk)
+                fh.write(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if total != created["size"] or h.hexdigest() != created["sha256"]:
+            raise RuntimeError("download size/sha256 mismatch; discarded")
+        os.replace(tmp, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    print(json.dumps({"file_id": a.file_id, "out": str(out),
+                      "size": total, "sha256": h.hexdigest()}))
+    return 0
+
 # ----------------------------------------------------------------------- CLI
 def _list_args(a):
     # R13: CLI always sends explicit new-style params (never the
@@ -1342,6 +1461,20 @@ def main(argv=None):
     gp.add_argument("message_id")
     ap = sub.add_parser("ack")
     ap.add_argument("message_id")
+    sf = sub.add_parser("send-file", help="stream a file to a recipient "
+                        "and post a message with it attached")
+    sf.add_argument("path")
+    sf.add_argument("--sender", default="muse")
+    sf.add_argument("--recipient", default="dot")
+    sf.add_argument("--subject", required=True)
+    sf.add_argument("--body")
+    sf.add_argument("--body-file")
+    sf.add_argument("--filename", default="")
+    gf = sub.add_parser("get-file", help="download an attached file "
+                        "by file_id (streaming, sha256-verified)")
+    gf.add_argument("file_id")
+    gf.add_argument("--out", required=True)
+    gf.add_argument("--force", action="store_true")
     sub.add_parser("daemon-status")
     sub.add_parser("daemon-start")
     sub.add_parser("daemon-stop")
@@ -1384,6 +1517,10 @@ def main(argv=None):
         elif a.cmd == "ack":
             print(_run_call("ack_message",
                             {"message_id": a.message_id}, direct))
+        elif a.cmd == "send-file":
+            return send_file(a, direct)
+        elif a.cmd == "get-file":
+            return get_file(a, direct)
     except DaemonUnknownOutcome as exc:
         print(f"mailbox_cli: {_sanitize(exc)}; OUTCOME UNKNOWN - the "
               f"write may have committed, do not retry blindly; "
