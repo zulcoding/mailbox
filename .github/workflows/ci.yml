@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install server deps (no live credentials anywhere)
+        run: pip install -r server/requirements.txt httpx
+      - name: Server tests (temp fixtures only)
+        run: |
+          python server/test_sse.py
+          python server/test_r13_compat.py
+          python server/test_store_sqlite.py
+      - name: Client daemon tests (temp fixtures only)
+        working-directory: client
+        run: python -m unittest test_mailbox_daemon -v
+      - name: Secret scan (bounded patterns, no private values)
+        run: |
+          ! grep -RInE '(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bap]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|whsec_[A-Za-z0-9+/=]{24,})' \
+            --exclude-dir=.git . || { echo "possible secret pattern found"; exit 1; }
+          echo "secret scan clean"

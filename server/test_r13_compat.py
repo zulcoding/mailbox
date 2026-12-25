@@ -123,8 +123,21 @@ assert ack2["acked_at"] == ack1["acked_at"]  # idempotent, no re-stamp
 fack = json.loads(mod.ack_message("foreign1"))
 assert fack == {"id": "foreign1", "status": "not_found"}, fack
 batch = json.loads(mod.ack_messages(["dot00001", "foreign1", "nope1234"]))
-assert [b["status"] for b in batch] == ["acked", "forbidden",
+assert [b["status"] for b in batch] == ["acked", "not_found",
                                         "not_found"], batch
+# existence oracle: foreign == missing shape, and no mutation
+assert batch[1] == {"id": "foreign1", "status": "not_found"}
+assert batch[2] == {"id": "nope1234", "status": "not_found"}
+st_foreign = json.loads(mod.set_message_status("foreign1", "done"))
+st_missing = json.loads(mod.set_message_status("nope1234", "done"))
+assert st_foreign == {"id": "foreign1", "status": "not_found"}, st_foreign
+assert st_missing == {"id": "nope1234", "status": "not_found"}, st_missing
+as_principal("muse")
+unchanged = json.loads(mod.get_message("foreign1"))
+assert not unchanged.get("read") and "acked_by" not in unchanged, unchanged
+assert "status" not in unchanged, unchanged
+as_principal("dot")
+print("oracle uniform not_found + no-mutation ok")
 assert all("message" not in b for b in batch)
 print("ack-fetch first/repeat/foreign/batch-no-bodies ok")
 
