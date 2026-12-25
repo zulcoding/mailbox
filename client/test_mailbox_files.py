@@ -126,5 +126,69 @@ class FileCliTest(unittest.TestCase):
             file_id="f" * 32, out=str(out_path), force=True), True), 0)
         self.assertEqual(out_path.read_bytes(), self.data)
 
+    def test_http_stream_no_connection_close(self):
+        # Live regression: urllib forced Connection:close and the
+        # public proxy truncated downloads; http.client must not.
+        import http.server, threading
+        seen = {}
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen["connection"] = self.headers.get("Connection")
+                seen["auth"] = self.headers.get("Authorization")
+                body = b"x" * 10400
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        orig = cli._base_url
+        cli._base_url = lambda: f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with cli._http_stream("GET", "/files/download/x",
+                                  "tok") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(len(resp.read()), 10400)
+        finally:
+            cli._base_url = orig
+            srv.shutdown()
+        self.assertNotEqual((seen["connection"] or "").lower(), "close")
+        self.assertEqual(seen["auth"], "Bearer tok")
+
+    def test_get_file_resume_range_after_truncation(self):
+        cli._run_call = lambda *a: json.dumps(
+            {"status": "ready", "download_path": "/files/download/x",
+             "download_token": "t", "size": len(self.data),
+             "sha256": self.sha})
+        calls = []
+        class Partial:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *e): return False
+            def read(self, n=-1):
+                if calls and len(calls) == 1 and not getattr(self, "_done", False):
+                    self._done = True
+                    return self._data
+                raise ConnectionResetError("truncated")
+            def __init__(self, data): self._data = data
+        def fake_http(method, path, token, body_file=None, size=None,
+                      extra_headers=None):
+            calls.append(extra_headers)
+            if len(calls) == 1:
+                return Partial(self.data[:4000])
+            assert extra_headers == {"Range": "bytes=4000-"}
+            resp = contextlib.closing(io.BytesIO(self.data[4000:]))
+            resp.status = 206
+            return resp
+        cli._http_stream = fake_http
+        out_path = self.tmp / "resume.zip"
+        self.assertEqual(cli.get_file(SimpleNamespace(
+            file_id="f" * 32, out=str(out_path), force=False), True), 0)
+        self.assertEqual(out_path.read_bytes(), self.data)
+        self.assertEqual(len(calls), 2)
+
 if __name__ == "__main__":
     unittest.main()

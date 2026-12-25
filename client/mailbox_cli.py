@@ -25,7 +25,8 @@ stored on disk, logged, or put in argv (the SSE env override above is
 the one deliberate exception, operator-supplied).
 """
 import argparse, asyncio, contextlib, fcntl, hashlib, json, os, re, socket
-import struct, subprocess, sys, tempfile, time, urllib.request
+import http.client, struct, subprocess, sys, tempfile, time
+import urllib.parse
 from pathlib import Path
 
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
@@ -1305,14 +1306,52 @@ def _sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 
-def _http_stream(method, path, token, *, body_file=None, size=None):
-    req = urllib.request.Request(
-        _base_url() + path, method=method,
-        data=body_file,
-        headers={"Authorization": "Bearer " + token,
-                 **({"Content-Length": str(size)}
-                    if size is not None else {})})
-    return urllib.request.urlopen(req, timeout=FILE_TIMEOUT)
+class _HttpStreamResponse:
+    """Minimal streaming response wrapper (read/status/context mgr)."""
+    def __init__(self, conn, resp):
+        self._conn, self._resp = conn, resp
+        self.status = resp.status
+    def read(self, n=-1):
+        return self._resp.read(n)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self._conn.close()
+        return False
+
+def _http_stream(method, path, token, *, body_file=None, size=None,
+                 extra_headers=None):
+    # http.client, not urllib.request: urllib forces
+    # "Connection: close", and live smoke 2026-12-26 showed the
+    # public proxy/Traefik path truncating FileResponse downloads
+    # under Connection:close (IncompleteRead 2372/5930 of 10400,
+    # consistent) while raw http.client/curl delivered byte-exact.
+    parts = urllib.parse.urlsplit(_base_url())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError("invalid MAILBOX_BASE_URL")
+    conn_cls = (http.client.HTTPSConnection if parts.scheme == "https"
+                else http.client.HTTPConnection)
+    conn = conn_cls(parts.hostname, parts.port, timeout=FILE_TIMEOUT)
+    headers = {"Authorization": "Bearer " + token}
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    if extra_headers:
+        headers.update(extra_headers)
+    full_path = (parts.path.rstrip("/") + path) or "/"
+    try:
+        conn.request(method, full_path, body=body_file, headers=headers)
+        resp = conn.getresponse()
+    except BaseException:
+        conn.close()
+        raise
+    if resp.status >= 400:
+        try:
+            resp.read(4096)
+        except Exception:
+            pass
+        conn.close()
+        raise RuntimeError(f"file HTTP {resp.status}")
+    return _HttpStreamResponse(conn, resp)
 
 def send_file(a, direct):
     path = Path(a.path)
@@ -1386,19 +1425,43 @@ def get_file(a, direct):
                                suffix=".part")
     total, h = 0, hashlib.sha256()
     try:
-        with os.fdopen(fd, "wb") as fh, _http_stream(
-                "GET", created["download_path"],
-                created["download_token"]) as resp:
-            for chunk in iter(lambda: resp.read(256 * 1024), b""):
-                total += len(chunk)
-                if total > created["size"]:
-                    # Hard cap while streaming: a wrong/compromised
-                    # endpoint must not fill the disk before the
-                    # final size check runs.
-                    raise RuntimeError(
-                        "download exceeds declared size; discarded")
-                h.update(chunk)
-                fh.write(chunk)
+        with os.fdopen(fd, "wb") as fh:
+            # Download token is reusable until expiry by design:
+            # resume with Range after a truncated stream instead of
+            # discarding progress (live proxy truncation smoke).
+            for attempt in range(8):
+                if total >= created["size"]:
+                    break
+                extra = ({"Range": f"bytes={total}-"}
+                         if total else None)
+                try:
+                    with _http_stream(
+                            "GET", created["download_path"],
+                            created["download_token"],
+                            extra_headers=extra) as resp:
+                        if total and getattr(resp, "status", 206) == 200:
+                            # Server ignored Range: restart cleanly.
+                            fh.seek(0); fh.truncate()
+                            total, h = 0, hashlib.sha256()
+                        for chunk in iter(
+                                lambda: resp.read(256 * 1024), b""):
+                            total += len(chunk)
+                            if total > created["size"]:
+                                # Hard cap while streaming: a wrong/
+                                # compromised endpoint must not fill
+                                # the disk before final size check.
+                                raise RuntimeError(
+                                    "download exceeds declared size; "
+                                    "discarded")
+                            h.update(chunk)
+                            fh.write(chunk)
+                except (OSError, http.client.HTTPException):
+                    if total >= created["size"]:
+                        break
+                    if attempt == 7:
+                        raise
+                if total < created["size"] and attempt < 7:
+                    time.sleep(min(0.5 * (attempt + 1), 2.0))
             fh.flush()
             os.fsync(fh.fileno())
         if total != created["size"] or h.hexdigest() != created["sha256"]:
