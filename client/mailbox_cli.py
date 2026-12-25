@@ -1319,6 +1319,11 @@ def send_file(a, direct):
     size = path.stat().st_size
     sha = _sha256_file(path)
     created = json.loads(_run_call("create_file_upload", {
+        # Legacy-admin transport has no principal: sender must be
+        # explicit (same normalized value post_message uses) or the
+        # server rejects empty effective sender with 403. Principal
+        # transport still enforces sender == principal server-side.
+        "sender": a.sender.strip().lower(),
         "recipient": a.recipient.strip().lower(),
         "filename": a.filename or path.name, "size": size,
         "sha256": sha}, direct))
@@ -1398,7 +1403,21 @@ def get_file(a, direct):
             os.fsync(fh.fileno())
         if total != created["size"] or h.hexdigest() != created["sha256"]:
             raise RuntimeError("download size/sha256 mismatch; discarded")
-        os.replace(tmp, out)
+        if a.force:
+            os.replace(tmp, out)
+        else:
+            # Atomic no-clobber publication: the exists() check at
+            # entry races concurrent get-file to the same absent
+            # destination (Dot PR7 P2). Hard-link in the same
+            # directory fails with FileExistsError if the target
+            # appeared meanwhile; original is retained, temp is
+            # cleaned by the except path below.
+            try:
+                os.link(tmp, out)
+            except FileExistsError:
+                raise RuntimeError(
+                    f"{out} exists; pass --force to overwrite")
+            os.unlink(tmp)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)

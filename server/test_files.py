@@ -261,4 +261,14 @@ assert mod._file_row(orph["file_id"]) is None
 for ext in (".part", ".bin"):
     assert not (Path(tmp) / "files" / (orph["file_id"] + ext)).exists()
 print("orphan expired uploading cleanup ok")
+
+# --- legacy-admin transport: explicit sender required (Dot PR7 P2)
+mod._current_principal.set(None)
+admin_created = json.loads(mod.create_file_upload(
+    "dot", "admin.bin", 2, sha(b"ab"), sender="muse"))
+assert admin_created["status"] == "pending", admin_created
+admin_empty = json.loads(mod.create_file_upload(
+    "dot", "admin2.bin", 2, sha(b"ab")))
+assert admin_empty["code"] == 403, admin_empty
+print("admin explicit-sender create_file_upload ok")
 print("ALL FILE TESTS PASS")

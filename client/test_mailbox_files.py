@@ -26,6 +26,7 @@ class FileCliTest(unittest.TestCase):
         def fake_call(tool, args, direct):
             self.calls.append((tool, args))
             if tool == "create_file_upload":
+                assert args["sender"] == "muse"  # admin transport needs it
                 assert args["size"] == len(self.data)
                 assert args["sha256"] == self.sha
                 return json.dumps({"status": "pending", "file_id": "f" * 32,
@@ -100,6 +101,30 @@ class FileCliTest(unittest.TestCase):
                 file_id="f" * 32, out=str(out_path), force=False), True)
         self.assertFalse(out_path.exists())
         self.assertEqual(list(self.tmp.glob("*.part")), [])
+
+    def test_get_file_no_clobber_race(self):
+        # File created after entry exists() check, before publish:
+        # no-force must retain the original, clean temp (Dot PR7 P2).
+        cli._run_call = lambda *a: json.dumps(
+            {"status": "ready", "download_path": "/files/download/x",
+             "download_token": "t", "size": len(self.data),
+             "sha256": self.sha})
+        out_path = self.tmp / "race.zip"
+        def racing_http(*a, **k):
+            out_path.write_bytes(b"original-winner")
+            return contextlib.closing(io.BytesIO(self.data))
+        cli._http_stream = racing_http
+        with self.assertRaises(RuntimeError):
+            cli.get_file(SimpleNamespace(
+                file_id="f" * 32, out=str(out_path), force=False), True)
+        self.assertEqual(out_path.read_bytes(), b"original-winner")
+        self.assertEqual(list(self.tmp.glob("*.part")), [])
+        # --force still replaces atomically
+        cli._http_stream = lambda *a, **k: contextlib.closing(
+            io.BytesIO(self.data))
+        self.assertEqual(cli.get_file(SimpleNamespace(
+            file_id="f" * 32, out=str(out_path), force=True), True), 0)
+        self.assertEqual(out_path.read_bytes(), self.data)
 
 if __name__ == "__main__":
     unittest.main()
