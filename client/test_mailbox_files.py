@@ -1,6 +1,6 @@
 """CLI send-file/get-file: streaming helpers, token never printed,
 overwrite refusal, sha256 verify. No network (fakes injected)."""
-import contextlib, hashlib, importlib.util, io, json, tempfile, unittest
+import contextlib, hashlib, os, importlib.util, io, json, tempfile, unittest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -189,6 +189,90 @@ class FileCliTest(unittest.TestCase):
             file_id="f" * 32, out=str(out_path), force=False), True), 0)
         self.assertEqual(out_path.read_bytes(), self.data)
         self.assertEqual(len(calls), 2)
+
+    def test_get_file_storage_partial_final_write_no_false_success(self):
+        # Dot PR8 P1: partial final-chunk local write + ENOSPC must
+        # not be treated as resumable network truncation, must not
+        # publish, must clean temp, must not retry Range past the
+        # unwritten bytes.
+        cli._run_call = lambda *a: json.dumps(
+            {"status": "ready", "download_path": "/files/download/x",
+             "download_token": "t", "size": len(self.data),
+             "sha256": self.sha})
+        calls = []
+        def fake_http(method, path, token, body_file=None, size=None,
+                      extra_headers=None):
+            calls.append(extra_headers)
+            resp = contextlib.closing(io.BytesIO(self.data))
+            resp.status = 200
+            return resp
+        cli._http_stream = fake_http
+        real_fdopen = os.fdopen
+        class FailingWriter:
+            def __init__(self, raw):
+                self._raw, self._writes = raw, 0
+            def write(self, view):
+                self._writes += 1
+                if self._writes == 1:
+                    return self._raw.write(bytes(view[:4000]))
+                raise OSError(28, "No space left on device")
+            def flush(self): return self._raw.flush()
+            def fileno(self): return self._raw.fileno()
+            def seek(self, *a): return self._raw.seek(*a)
+            def truncate(self, *a): return self._raw.truncate(*a)
+            def __enter__(self): return self
+            def __exit__(self, *e):
+                self._raw.close(); return False
+        cli.os.fdopen = lambda fd, mode: FailingWriter(
+            real_fdopen(fd, mode))
+        out_path = self.tmp / "enospc.zip"
+        try:
+            with self.assertRaises(RuntimeError):
+                cli.get_file(SimpleNamespace(
+                    file_id="f" * 32, out=str(out_path),
+                    force=False), True)
+        finally:
+            cli.os.fdopen = real_fdopen
+        self.assertFalse(out_path.exists())
+        self.assertEqual(list(self.tmp.glob("*.part")), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_get_file_zero_byte(self):
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        cli._run_call = lambda *a: json.dumps(
+            {"status": "ready", "download_path": "/files/download/x",
+             "download_token": "t", "size": 0, "sha256": empty_sha})
+        def forbidden(*a, **k):
+            raise AssertionError("zero-byte must not stream")
+        cli._http_stream = forbidden
+        out_path = self.tmp / "empty.bin"
+        self.assertEqual(cli.get_file(SimpleNamespace(
+            file_id="f" * 32, out=str(out_path), force=False), True), 0)
+        self.assertEqual(out_path.read_bytes(), b"")
+
+    def test_proxy_env_preserved(self):
+        saved = {k: os.environ.get(k) for k in
+                 ("https_proxy", "HTTPS_PROXY", "http_proxy",
+                  "HTTP_PROXY", "all_proxy", "ALL_PROXY",
+                  "no_proxy", "NO_PROXY")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ["https_proxy"] = "http://proxy.example:3128"
+            os.environ["no_proxy"] = "localhost,.internal.example"
+            self.assertEqual(
+                cli._proxy_for("https", "mailbox.example").hostname,
+                "proxy.example")
+            self.assertIsNone(cli._proxy_for("https", "localhost"))
+            self.assertIsNone(
+                cli._proxy_for("https", "db.internal.example"))
+            self.assertIsNone(cli._proxy_for("http", "mailbox.example"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 if __name__ == "__main__":
     unittest.main()
