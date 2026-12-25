@@ -115,6 +115,62 @@ async def run_checks():
         finally:
             mod.ADMIN_ENABLED = True
         print("admin retired 403 ok")
+        # MAILBOX_TOKEN gate on admin path: wrong presented 401,
+        # required-missing 401, correct X-API-Key 200, principal
+        # bearer exempt even with TOKEN set.
+        mod.TOKEN = "token-0123456789abcdef0123"
+        try:
+            r = await client.get(
+                f"/{ADMIN}/events/stream", params={"recipient": "muse"},
+                headers={"X-API-Key": "wrong-token-0123456789"})
+            assert r.status_code == 401, r.status_code
+            os.environ["MAILBOX_TOKEN_REQUIRED"] = "1"
+            try:
+                r = await client.get(f"/{ADMIN}/events/stream",
+                                     params={"recipient": "muse"})
+                assert r.status_code == 401, r.status_code
+            finally:
+                os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
+            async with client.stream(
+                    "GET", f"/{ADMIN}/events/stream",
+                    params={"recipient": "muse"},
+                    headers={"X-API-Key": mod.TOKEN}) as resp:
+                assert resp.status_code == 200, resp.status_code
+                await read_until(resp.aiter_lines(),
+                                 '"recipient": "muse"')
+            async with client.stream(
+                    "GET", "/events/stream", params={"recipient": "dot"},
+                    headers={"Authorization": "Bearer " + DOT}) as resp:
+                assert resp.status_code == 200, resp.status_code
+                await read_until(resp.aiter_lines(),
+                                 '"recipient": "dot"')
+        finally:
+            mod.TOKEN = ""
+        print("MAILBOX_TOKEN gate + principal exempt ok")
+        # Neon P2 regression: abort before generator starts (send
+        # fails on response.start) must not leak subscriber slots.
+        async def aborting_send(_msg):
+            raise RuntimeError("client aborted pre-generator")
+
+        async def _receive():
+            return {"type": "http.disconnect"}
+
+        for _ in range(8):
+            scope = {"type": "http", "method": "GET",
+                     "path": "/events/stream",
+                     "query_string": b"recipient=dot"}
+            try:
+                await mod._handle_sse(
+                    scope, _receive, aborting_send,
+                    {"authorization": "Bearer " + DOT})
+                raise AssertionError("abort must propagate")
+            except RuntimeError:
+                pass
+        assert not mod._sse_subscribers.get("dot"), mod._sse_subscribers
+        probe = mod._SseSubscriber("dot", asyncio.get_running_loop())
+        assert mod._sse_register(probe), "cap leaked by pre-gen aborts"
+        mod._sse_unregister(probe)
+        print("pre-generator abort slot-leak regression ok")
         mod.SECRET_PATH_COMPAT = True  # legacy opt-in for path tests
         r = await client.get(f"/{DOT}/events/stream",
                              params={"recipient": "muse"})

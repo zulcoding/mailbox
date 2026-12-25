@@ -9,12 +9,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: Install server deps (no live credentials anywhere)
-        run: pip install -r server/requirements.txt httpx
+        run: pip install -r server/requirements.txt httpx==0.28.1
       - name: Server tests (temp fixtures only)
         run: |
           python server/test_sse.py
@@ -22,6 +22,8 @@ jobs:
           python server/test_store_sqlite.py
       - name: Client daemon tests (temp fixtures only)
         working-directory: client
+        env:
+          MAILBOX_DAEMON_SSE: "0"  # tests must never dial live SSE
         run: python -m unittest test_mailbox_daemon -v
       - name: Secret scan self-test (synthetic token must reject without leaking)
         run: |
@@ -35,6 +37,10 @@ jobs:
           case "$out" in
             *gh''p_*) echo "self-test: scanner leaked match content"; exit 1 ;;
           esac
+          printf 'sk-''proj-%s\n' "$(printf 'B%.0s' $(seq 1 24))" > "$tmp/fixture2.txt"
+          out="$(bash scripts/secret_scan.sh "$tmp/fixture2.txt" 2>&1)"; rc=$?
+          if [ "$rc" -ne 1 ]; then echo "self-test: sk-proj expected reject 1, got $rc"; exit 1; fi
+          case "$out" in *sk-''proj-*) echo "self-test: scanner leaked sk-proj"; exit 1 ;; esac
           clean="$(mktemp -d)"; echo "nothing here" > "$clean/ok.txt"
           bash scripts/secret_scan.sh "$clean"; rc=$?
           if [ "$rc" -ne 0 ]; then echo "self-test: expected clean exit 0, got $rc"; exit 1; fi

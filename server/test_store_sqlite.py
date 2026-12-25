@@ -127,6 +127,22 @@ assert dedup_arch["status"] == "deduped", dedup_arch
 cs_arch = json.loads(mod.command_status("cmd-arch"))
 assert cs_arch["status"] == "acked", cs_arch
 print("archive identity/dedupe/sender-page ok")
+# archived-foreign oracle: dot touching muse's archived oldread1 gets
+# uniform not_found (ack/batch/status), no leak, no mutation.
+as_principal("dot")
+_arch_foreign = json.loads(mod.ack_message("oldread1"))
+assert _arch_foreign["status"] == "not_found", _arch_foreign
+assert "message" not in _arch_foreign, _arch_foreign
+assert [b["status"] for b in
+        json.loads(mod.ack_messages(["oldread1"]))] == ["not_found"]
+assert json.loads(mod.set_message_status(
+    "oldread1", "done")) == {"id": "oldread1", "status": "not_found"}
+_payload = json.loads(conn.execute(
+    "SELECT payload FROM messages_archive WHERE id='oldread1'"
+).fetchone()[0])
+assert _payload.get("status") == "acted", _payload
+as_principal("muse")
+print("archived-foreign uniform not_found + no-mutation ok")
 
 # rollback freeze: export delta merges SQLite ack/status/post into JSON
 import subprocess, sys

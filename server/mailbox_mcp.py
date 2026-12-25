@@ -805,12 +805,20 @@ async def _handle_sse(scope, receive, send, headers: dict) -> None:
     if not _sse_register(sub):
         return await JSONResponse({"error": "too_many_subscribers"},
                                   status_code=429)(scope, receive, send)
-    response = StreamingResponse(
-        _sse_stream(sub), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache",
-                 "X-Accel-Buffering": "no",
-                 "Connection": "keep-alive"})
-    await response(scope, receive, send)
+    try:
+        response = StreamingResponse(
+            _sse_stream(sub), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache",
+                     "X-Accel-Buffering": "no",
+                     "Connection": "keep-alive"})
+        await response(scope, receive, send)
+    finally:
+        # Neon P2: abort before the generator starts (e.g. send fails
+        # on response.start) never runs _sse_stream's finally, so the
+        # handler owns unregister; 8 such aborts must not leak the
+        # per-recipient cap until restart. Idempotent with generator.
+        sub.closed = True
+        _sse_unregister(sub)
 
 class _RpcError(Exception):
     def __init__(self, code: int, message: str, data: dict | None = None):
