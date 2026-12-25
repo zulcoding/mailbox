@@ -736,10 +736,30 @@ async def _sse_stream(sub: _SseSubscriber):
         sub.closed = True
         _sse_unregister(sub)
 
-def _sse_authenticate(secret_part: str, recipient: str, headers: dict):
-    """Returns (status, principal_or_None). status 200 = allowed.
-    Unknown secret is a uniform 404 (no oracle); a principal asking
-    for another recipient is 403; TOKEN gate mirrors the MCP path."""
+def _sse_authenticate(secret_part, recipient: str, headers: dict):
+    """Shared auth semantics with the MCP endpoint (Dot R1 P2):
+    - Bearer at /events/stream: principal secret = own recipient only;
+      TOKEN = admin (only when ADMIN_ENABLED, same as /mcp).
+    - Secret-in-URL /<secret>/events/stream: admin secret mirrors
+      MCP_PATH (ADMIN_ENABLED required); principal secret ONLY when
+      MAILBOX_SECRET_PATH_COMPAT=1, otherwise uniform 404 exactly like
+      an unknown secret (no oracle, no expanded transport authority).
+    - TOKEN gate mirrors MCP for the admin path (presented-wrong or
+      required-missing = 401; authenticated principals exempt).
+    Returns (status, principal_or_None); 200 = allowed."""
+    auth = headers.get("authorization", "")
+    bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
+    if secret_part is None:  # /events/stream, bearer only
+        if not bearer:
+            return 401, None
+        for cand in PRINCIPAL_PATHS.values():
+            if hmac.compare_digest(bearer, cand["secret"]):
+                if recipient != cand["name"]:
+                    return 403, None
+                return 200, cand
+        if ADMIN_ENABLED and TOKEN and hmac.compare_digest(bearer, TOKEN):
+            return 200, None
+        return 401, None
     principal = None
     for cand in PRINCIPAL_PATHS.values():
         if hmac.compare_digest(secret_part, cand["secret"]):
@@ -748,14 +768,14 @@ def _sse_authenticate(secret_part: str, recipient: str, headers: dict):
     is_admin = bool(SECRET) and hmac.compare_digest(secret_part, SECRET)
     if principal is None and not is_admin:
         return 404, None
+    if principal is not None and not SECRET_PATH_COMPAT:
+        return 404, None  # bearer-only default, uniform with unknown
     if is_admin and not ADMIN_ENABLED:
         return 403, None  # legacy admin retired, same as MCP path
     if principal is not None and recipient != principal["name"]:
         return 403, None
     if TOKEN and principal is None:
-        auth = headers.get("authorization", "")
-        presented = auth[7:] if auth.lower().startswith("bearer ") \
-            else headers.get("x-api-key", "")
+        presented = bearer or headers.get("x-api-key", "")
         required = os.environ.get("MAILBOX_TOKEN_REQUIRED") == "1"
         if (presented and not hmac.compare_digest(presented, TOKEN)) \
                 or (required and not presented):
@@ -764,7 +784,8 @@ def _sse_authenticate(secret_part: str, recipient: str, headers: dict):
 
 async def _handle_sse(scope, receive, send, headers: dict) -> None:
     parts = scope["path"].strip("/").split("/")
-    secret_part = urllib.parse.unquote(parts[0]) if parts else ""
+    secret_part = (urllib.parse.unquote(parts[0])
+                   if len(parts) == 3 else None)
     query = urllib.parse.parse_qs(
         scope.get("query_string", b"").decode("utf-8", "replace"))
     recipient = _norm_name((query.get("recipient") or [""])[0])
@@ -1725,7 +1746,7 @@ class _EventsMiddleware:
                    for k, v in scope.get("headers", [])}
         # SSE stream: /<secret>/events/stream (additive; MCP untouched)
         _seg = path.strip("/").split("/")
-        if len(_seg) == 3 and _seg[1:] == ["events", "stream"]:
+        if _seg[-2:] == ["events", "stream"] and len(_seg) in (2, 3):
             return await _handle_sse(scope, receive, send, headers)
         principal = None
         if SECRET_PATH_COMPAT:

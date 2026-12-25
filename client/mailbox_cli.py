@@ -466,7 +466,13 @@ class SseWakeSubscriber:
                   "created_at": payload.get("created_at"),
                   "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         _ensure_runtime(self._dir)
-        fd = os.open(self._dir / "events.jsonl",
+        events_path = self._dir / "events.jsonl"
+        try:
+            if events_path.stat().st_size > 1024 * 1024:
+                os.replace(events_path, self._dir / "events.jsonl.1")
+        except OSError:
+            pass
+        fd = os.open(events_path,
                      os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as f:
             f.write(json.dumps(record) + "\n")
@@ -502,13 +508,13 @@ class SseWakeSubscriber:
 
     # -- transport -------------------------------------------------
     @contextlib.asynccontextmanager
-    async def _httpx_transport(self, url):
+    async def _httpx_transport(self, url, headers=None):
         import httpx
+        hdrs = {"Accept": "text/event-stream"}
+        hdrs.update(headers or {})
         async with httpx.AsyncClient(
                 timeout=httpx.Timeout(15, read=90)) as client:
-            async with client.stream(
-                    "GET", url,
-                    headers={"Accept": "text/event-stream"}) as resp:
+            async with client.stream("GET", url, headers=hdrs) as resp:
                 yield resp.status_code, resp.aiter_lines()
 
     async def _wait(self, seconds, stop_event):
@@ -520,42 +526,60 @@ class SseWakeSubscriber:
 
     async def run(self, stop_event):
         backoff = self._backoff_base
-        first = True
+        iteration = 0
         while not stop_event.is_set():
+            iteration += 1
             secret_value = None
+            slow_waited = False
             try:
                 secret_value = await self._secret_provider()
-                url = (f"{self._base_url}/{secret_value}"
-                       f"/events/stream?recipient={self._recipient}")
-                async with self._transport(url) as (status, lines):
-                    if status == 404:
-                        self.connected = False
-                        self._log("sse not available (404); slow retry")
-                        await self._wait(self._not_found_delay, stop_event)
-                        continue
-                    if status != 200:
-                        raise RuntimeError(f"sse HTTP {status}")
-                    self.connected = True
-                    backoff = self._backoff_base
-                    if not first:
-                        self.reconnects += 1
-                    first = False
-                    self._log("sse connected")
-                    event_name, data_lines = None, []
-                    async for line in lines:
-                        if stop_event.is_set():
+                modes = [
+                    (f"{self._base_url}/events/stream"
+                     f"?recipient={self._recipient}",
+                     {"Authorization": f"Bearer {secret_value}"}),
+                    (f"{self._base_url}/{secret_value}"
+                     f"/events/stream?recipient={self._recipient}",
+                     {}),
+                ]
+                last_status = None
+                for mode_index, (url, hdrs) in enumerate(modes):
+                    async with self._transport(url, hdrs) as (status, lines):
+                        last_status = status
+                        if status in (401, 403, 404) \
+                                and mode_index + 1 < len(modes):
+                            continue  # try next auth mode
+                        if status == 404:
+                            self.connected = False
+                            self._log("sse not available (404); "
+                                      "slow retry")
+                            await self._wait(self._not_found_delay,
+                                             stop_event)
+                            slow_waited = True
                             break
-                        if line.startswith(":"):
-                            continue  # heartbeat comment
-                        if line.startswith("event:"):
-                            event_name = line[6:].strip()
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].strip())
-                        elif line == "":
-                            if data_lines:
-                                self.handle_event(
-                                    event_name, "\n".join(data_lines))
-                            event_name, data_lines = None, []
+                        if status != 200:
+                            raise RuntimeError(f"sse HTTP {status}")
+                        self.connected = True
+                        if iteration > 1:
+                            self.reconnects += 1
+                        self._log("sse connected")
+                        event_name, data_lines = None, []
+                        async for line in lines:
+                            backoff = self._backoff_base  # healthy
+                            if stop_event.is_set():
+                                break
+                            if line.startswith(":"):
+                                continue  # heartbeat comment
+                            if line.startswith("event:"):
+                                event_name = line[6:].strip()
+                            elif line.startswith("data:"):
+                                data_lines.append(line[5:].strip())
+                            elif line == "":
+                                if data_lines:
+                                    self.handle_event(
+                                        event_name,
+                                        "\n".join(data_lines))
+                                event_name, data_lines = None, []
+                        break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -566,8 +590,9 @@ class SseWakeSubscriber:
                 self.connected = False
             if stop_event.is_set():
                 break
-            await self._wait(backoff, stop_event)
-            backoff = min(self._backoff_cap, backoff * 2)
+            if not slow_waited:
+                await self._wait(backoff, stop_event)
+                backoff = min(self._backoff_cap, backoff * 2)
 
 
 class DaemonCore:
