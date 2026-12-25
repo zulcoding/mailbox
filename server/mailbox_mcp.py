@@ -1522,11 +1522,10 @@ def _ack_many(message_ids, *, include_message=False):
                         if (principal is not None and _norm_name(
                                 am.get("recipient", ""))
                                 != principal["name"]):
+                            # Uniform not_found: foreign ids must not
+                            # be distinguishable from missing (oracle).
                             results.append(json.dumps(
-                                {"id": message_id, "status": "not_found"}
-                                if include_message else
-                                {"id": message_id, "status": "forbidden",
-                                 "code": 403}))
+                                {"id": message_id, "status": "not_found"}))
                         else:
                             res = {"id": message_id, "status": "acked",
                                    "acked_by": am.get("acked_by"),
@@ -1542,10 +1541,7 @@ def _ack_many(message_ids, *, include_message=False):
                 if (principal is not None and _norm_name(
                         m.get("recipient", "")) != principal["name"]):
                     results.append(json.dumps(
-                        {"id": message_id, "status": "not_found"}
-                        if include_message else
-                        {"id": message_id, "status": "forbidden",
-                         "code": 403}))
+                        {"id": message_id, "status": "not_found"}))
                     continue
                 if not m.get("read") or not m.get("acked_at") \
                         or not m.get("acked_by"):
@@ -1586,7 +1582,7 @@ def set_message_status(message_id: str, status: str) -> str:
                     return
                 am = json.loads(arch[0])
                 if principal is not None and _norm_name(am.get("recipient", "")) != principal["name"]:
-                    result.update(id=message_id, status="forbidden", code=403)
+                    result.update(id=message_id, status="not_found")
                     return
                 if am.get("status") != status or not am.get("status_at") or not am.get("status_by"):
                     am.update(status=status, status_by=principal["name"] if principal else "admin",
@@ -1600,7 +1596,7 @@ def set_message_status(message_id: str, status: str) -> str:
                 return
             m = _row_msg(row)
             if principal is not None and _norm_name(m.get("recipient", "")) != principal["name"]:
-                result.update(id=message_id, status="forbidden", code=403)
+                result.update(id=message_id, status="not_found")
                 return
             if m.get("status") != status or not m.get("status_at") or not m.get("status_by"):
                 m.update(status=status, status_by=principal["name"] if principal else "admin",
@@ -1720,9 +1716,9 @@ def _principal_allows(principal: dict, rpc) -> bool:
         return True  # tool itself restricts to own commands
     if tool in ("ack_message", "ack_messages", "set_message_status",
                 "get_message"):
-        # Let the tool enforce per-id ownership: it returns
-        # not_found/forbidden per id (bridge ack contract maps
-        # forbidden -> 404). Rejecting here turned missing/foreign
+        # Let the tool enforce per-id ownership: it returns uniform
+        # not_found per id for foreign and missing alike (bridge ack
+        # contract maps that to 404). Rejecting here turned missing/foreign
         # ids into a transport 403, poisoning bridge ack_states with
         # unknown 502/409 (Gemini R9 P2). No data leaks: the tool
         # never mutates or reveals foreign messages.
