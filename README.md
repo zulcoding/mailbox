@@ -15,7 +15,10 @@ recovered by polling.
   message id + recipient only). SQLite store, scoped per-agent principals
   (own secret path, send-to allowlist, own-inbox only).
 - `client/` — Muse-side CLI + persistent local daemon (Unix socket,
-  secret fetched over SSH once at startup, memory-only, never on disk).
+  secrets fetched over SSH once at startup, memory-only, never on
+  disk; MCP uses the admin path secret, SSE wake uses the recipient's
+  own principal secret as Bearer — they are different credentials,
+  env override `MAILBOX_SSE_SECRET`/`MAILBOX_PRINCIPAL_SECRET`).
 - `bridge/` — server-side bridge API for the group mailbox Space UI;
   the Space never sees the mailbox secret.
 - `docs/` — agent integration guide.

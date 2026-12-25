@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for mailbox_cli daemon mode. Fake MCP + fake secret only."""
-import asyncio, contextlib, json, os, socket, stat, sys, tempfile
-import threading, types, unittest
+import asyncio, contextlib, json, os, socket, stat, subprocess, sys
+import tempfile, threading, types, unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -670,6 +671,10 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
             # 404 slow retry, then backoff 1s, reset after connect
             self.assertEqual(waits, [120.0, 1.0, 1.0])
             self.assertEqual(sub.events_seen, 1)  # dupe m1 deduped
+            latest = json.loads((Path(td) / "latest.json").read_text())
+            self.assertTrue(latest["catchup_needed"])  # after reconnect
+            self.assertGreaterEqual(latest["sse_reconnects"], 1)
+            self.assertNotIn("FAKESECRET", json.dumps(latest))
             self.assertFalse(sub.connected)
             self.assertGreaterEqual(sub.reconnects, 1)
 
@@ -701,15 +706,36 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(sub.run(stop), 5)
         return sub, attempts, waits
 
-    async def test_auth_401_403_never_secret_url_fallback(self):
+    async def test_auth_401_403_terminal_never_secret_url_fallback(self):
         import tempfile
         for status in (401, 403):
             with tempfile.TemporaryDirectory() as td:
-                _sub, attempts, waits = await self._run_scripted(
-                    td, [(status, [])], path_compat=True)
+                logs = []
+                sub, attempts, waits = await self._run_scripted(
+                    td, [(status, [])], path_compat=True,
+                    log_fn=logs.append)
+                # Terminal: one bearer attempt, no secret-in-URL
+                # fallback, no retry wait, auth state visible.
                 self.assertEqual(len(attempts), 1, status)
                 self.assertNotIn("FAKESECRET", attempts[0][0])
-                self.assertEqual(waits, [1.0])
+                self.assertEqual(
+                    attempts[0][1].get("Authorization"),
+                    "Bearer FAKESECRET")
+                self.assertEqual(waits, [])
+                self.assertEqual(sub.auth_failed, status)
+                self.assertEqual(sub.status()["sse_auth_failed"], status)
+                self.assertNotIn("FAKESECRET", "\n".join(logs))
+
+    async def test_ready_only_stream_does_not_reset_backoff(self):
+        import tempfile
+        ready = ["event: ready", 'data: {"recipient": "muse"}', ""]
+        with tempfile.TemporaryDirectory() as td:
+            _sub, attempts, waits = await self._run_scripted(
+                td, [(200, ready), (200, ready), (200, ready)],
+                stop_after_waits=3)
+            self.assertEqual(len(attempts), 3)
+            # Ready alone is not healthy: backoff keeps doubling.
+            self.assertEqual(waits, [1.0, 2.0, 4.0])
 
     async def test_path_compat_opt_in_404_only_and_recipient_env(self):
         import tempfile
@@ -744,6 +770,140 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(st["sse_connected"])
         self.assertIsNone(st["sse_last_event_at"])
         self.assertEqual(st["sse_reconnects"], 0)
+
+
+class PrincipalSecretTests(unittest.IsolatedAsyncioTestCase):
+    """SSE bearer must be the recipient principal secret, never the
+    admin MAILBOX_PATH_SECRET (that mismatch was the live 401)."""
+
+    def test_env_override_wins_over_ssh(self):
+        env = {"MAILBOX_SSE_SECRET": "ENV-SSE-SECRET",
+               "MAILBOX_PRINCIPAL_SECRET": "ENV-PRINCIPAL-SECRET"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(mc.subprocess, "run",
+                                  side_effect=AssertionError("ssh")):
+            self.assertEqual(mc.fetch_principal_secret("muse"),
+                             "ENV-SSE-SECRET")
+            os.environ.pop("MAILBOX_SSE_SECRET")
+            self.assertEqual(mc.fetch_principal_secret("muse"),
+                             "ENV-PRINCIPAL-SECRET")
+
+    def test_ssh_parses_only_recipient_entry_server_side(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["argv"] = argv
+            seen["input"] = kw.get("input")
+            return types.SimpleNamespace(stdout="MUSE-PRINCIPAL\n",
+                                         stderr="")
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(mc.subprocess, "run", fake_run):
+            os.environ.pop("MAILBOX_SSE_SECRET", None)
+            os.environ.pop("MAILBOX_PRINCIPAL_SECRET", None)
+            self.assertEqual(mc.fetch_principal_secret("muse"),
+                             "MUSE-PRINCIPAL")
+        self.assertTrue(seen["argv"][-1].endswith("python3 - muse"))
+        self.assertIn("MAILBOX_PRINCIPAL_SECRETS_JSON", seen["input"])
+        self.assertNotIn("MAILBOX_PATH_SECRET", seen["input"])
+        self.assertNotIn("MUSE-PRINCIPAL", " ".join(seen["argv"]))
+
+    def test_remote_script_prints_only_own_secret(self):
+        roster = {"muse": {"secret": "muse-secret-value-0123456789"},
+                  "dot": {"secret": "dot-secret-value-0123456789"}}
+        for quoted in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                env_path = Path(td) / "mailbox.env"
+                raw = json.dumps(roster)
+                if quoted:
+                    raw = "'" + raw + "'"
+                env_path.write_text(
+                    "MAILBOX_PATH_SECRET=admin-secret-value\n"
+                    f"MAILBOX_PRINCIPAL_SECRETS_JSON={raw}\n")
+                out = subprocess.run(
+                    [sys.executable, "-c", mc._PRINCIPAL_SECRET_SCRIPT,
+                     "muse", str(env_path)],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(),
+                                 "muse-secret-value-0123456789")
+                self.assertNotIn("dot-secret", out.stdout + out.stderr)
+                self.assertNotIn("admin-secret", out.stdout + out.stderr)
+                missing = subprocess.run(
+                    [sys.executable, "-c", mc._PRINCIPAL_SECRET_SCRIPT,
+                     "gemini", str(env_path)],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(missing.returncode, 1)
+                self.assertNotIn("secret-value",
+                                 missing.stdout + missing.stderr)
+
+    def test_invalid_recipient_rejected_before_ssh(self):
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(mc.subprocess, "run",
+                                  side_effect=AssertionError("ssh")):
+            os.environ.pop("MAILBOX_SSE_SECRET", None)
+            os.environ.pop("MAILBOX_PRINCIPAL_SECRET", None)
+            with self.assertRaises(RuntimeError):
+                mc.fetch_principal_secret("muse;rm -rf /")
+
+    async def test_core_separates_mcp_admin_from_sse_principal(self):
+        urls = []
+
+        @contextlib.asynccontextmanager
+        async def factory(url):
+            urls.append(url)
+            yield FakeSession(FakeFactory())
+
+        sse_calls = []
+
+        def sse_provider(recipient):
+            sse_calls.append(recipient)
+            return "PRINCIPAL-" + recipient
+
+        core = mc.DaemonCore(secret_provider=lambda: "ADMIN-PATH-SECRET",
+                             sse_secret_provider=sse_provider,
+                             session_factory=factory)
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertIn("/ADMIN-PATH-SECRET/mcp", urls[0])
+        self.assertNotIn("PRINCIPAL", urls[0])  # MCP unchanged
+        self.assertEqual(await core.ensure_sse_secret("muse"),
+                         "PRINCIPAL-muse")
+        self.assertEqual(await core.ensure_sse_secret("muse"),
+                         "PRINCIPAL-muse")
+        self.assertEqual(sse_calls, ["muse"])  # cached, memory only
+        self.assertEqual(core.ssh_fetch_count, 1)  # MCP fetch only
+        await core.close_session()
+
+    async def test_subscriber_bearer_is_principal_not_admin(self):
+        with tempfile.TemporaryDirectory() as td:
+            attempts, logs = [], []
+
+            @contextlib.asynccontextmanager
+            async def transport(url, headers=None):
+                attempts.append((url, headers or {}))
+
+                async def gen():
+                    if False:
+                        yield ""
+                yield 401, gen()
+
+            core = mc.DaemonCore(
+                secret_provider=lambda: "ADMIN-PATH-SECRET",
+                sse_secret_provider=lambda r: "PRINCIPAL-" + r,
+                session_factory=FakeFactory())
+            sub = mc.SseWakeSubscriber(
+                lambda: core.ensure_sse_secret("muse"), td,
+                recipient="muse", transport=transport,
+                log_fn=logs.append)
+            await asyncio.wait_for(sub.run(asyncio.Event()), 5)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0][1].get("Authorization"),
+                             "Bearer PRINCIPAL-muse")
+            self.assertNotIn("ADMIN-PATH-SECRET",
+                             attempts[0][0] + "\n".join(logs))
+            self.assertNotIn("PRINCIPAL-muse",
+                             attempts[0][0] + "\n".join(logs))
+            self.assertEqual(sub.auth_failed, 401)
 
 
 if __name__ == "__main__":
