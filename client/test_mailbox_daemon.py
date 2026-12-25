@@ -165,8 +165,12 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
 
 HELPER = r"""
 import asyncio, contextlib, json, os, sys, types
+os.environ["MAILBOX_DAEMON_SSE"] = "0"  # Neon P2: tests never dial live
 sys.path.insert(0, {proto!r})
 import mailbox_cli as mc
+def _no_sse(*a, **k):
+    raise AssertionError("SSE subscriber constructed in daemon test")
+mc.SseWakeSubscriber = _no_sse  # assert no outbound SSE in tests
 def _res(t):
     return types.SimpleNamespace(content=[types.SimpleNamespace(text=t)])
 class S:
@@ -633,7 +637,7 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
                 'data: {"message_id": "m1", "recipient": "muse", '
                 '"sender": "varza", "created_at": "t"}', "",
             ]
-            script = [(404, []), (404, []), (500, []), (200, lines_ok)]
+            script = [(404, []), (500, []), (200, lines_ok)]
 
             @contextlib.asynccontextmanager
             async def transport(url, headers=None):
@@ -657,17 +661,81 @@ class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
                 provider, td, transport=transport, sleep=fake_sleep,
                 backoff_base=1.0, backoff_cap=60.0, not_found_delay=120.0)
             await asyncio.wait_for(sub.run(stop), 5)
-            self.assertEqual(len(attempts), 4)
-            # bearer first (no secret in URL), secret-path fallback
-            self.assertNotIn("FAKESECRET", attempts[0][0])
-            self.assertEqual(attempts[0][1].get("Authorization"),
-                             "Bearer FAKESECRET")
-            self.assertIn("/FAKESECRET/events/stream", attempts[1][0])
+            self.assertEqual(len(attempts), 3)
+            # Neon P2: bearer-only by default, secret never in URL
+            for url, hdrs in attempts:
+                self.assertNotIn("FAKESECRET", url)
+                self.assertTrue(
+                    hdrs.get("Authorization", "").startswith("Bearer "))
             # 404 slow retry, then backoff 1s, reset after connect
             self.assertEqual(waits, [120.0, 1.0, 1.0])
             self.assertEqual(sub.events_seen, 1)  # dupe m1 deduped
             self.assertFalse(sub.connected)
             self.assertGreaterEqual(sub.reconnects, 1)
+
+    async def _run_scripted(self, td, script, stop_after_waits=1,
+                            **kw):
+        attempts, waits, stop = [], [], asyncio.Event()
+
+        @contextlib.asynccontextmanager
+        async def transport(url, headers=None):
+            attempts.append((url, headers or {}))
+            status, lines = script[min(len(attempts) - 1,
+                                        len(script) - 1)]
+
+            async def gen():
+                for line in lines:
+                    yield line
+            yield status, gen()
+
+        async def fake_sleep(seconds, stop_event):
+            waits.append(seconds)
+            if len(waits) >= stop_after_waits:
+                stop_event.set()
+
+        async def provider():
+            return "FAKESECRET"
+
+        sub = mc.SseWakeSubscriber(provider, td, transport=transport,
+                                   sleep=fake_sleep, **kw)
+        await asyncio.wait_for(sub.run(stop), 5)
+        return sub, attempts, waits
+
+    async def test_auth_401_403_never_secret_url_fallback(self):
+        import tempfile
+        for status in (401, 403):
+            with tempfile.TemporaryDirectory() as td:
+                _sub, attempts, waits = await self._run_scripted(
+                    td, [(status, [])], path_compat=True)
+                self.assertEqual(len(attempts), 1, status)
+                self.assertNotIn("FAKESECRET", attempts[0][0])
+                self.assertEqual(waits, [1.0])
+
+    async def test_path_compat_opt_in_404_only_and_recipient_env(self):
+        import tempfile
+        lines_ok = ["event: ready", 'data: {"recipient": "dot"}', ""]
+        with tempfile.TemporaryDirectory() as td:
+            _sub, attempts, _waits = await self._run_scripted(
+                td, [(404, []), (200, lines_ok)], path_compat=True,
+                recipient="dot")
+            self.assertEqual(len(attempts), 2)
+            self.assertNotIn("FAKESECRET", attempts[0][0])
+            self.assertIn("recipient=dot", attempts[0][0])
+            self.assertIn("/FAKESECRET/events/stream", attempts[1][0])
+        old = os.environ.get("MAILBOX_RECIPIENT")
+        os.environ["MAILBOX_RECIPIENT"] = "dot"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                async def provider():
+                    return "FAKESECRET"
+                sub = mc.SseWakeSubscriber(provider, td)
+                self.assertEqual(sub._recipient, "dot")
+                self.assertFalse(sub._path_compat)
+        finally:
+            if old is None:
+                os.environ.pop("MAILBOX_RECIPIENT", None)
+            else:
+                os.environ["MAILBOX_RECIPIENT"] = old
 
     async def test_core_status_sse_fields(self):
         core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",

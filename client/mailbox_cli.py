@@ -415,14 +415,26 @@ class SseWakeSubscriber:
     gracefully with a slow retry. Events are best-effort wake hints;
     list_inbox stays the source of truth."""
 
-    def __init__(self, secret_provider, runtime_dir, recipient="muse",
+    def __init__(self, secret_provider, runtime_dir, recipient=None,
                  base_url="https://mailbox.halotec.my.id",
                  transport=None, sleep=None, log_fn=None,
                  backoff_base=1.0, backoff_cap=60.0,
-                 not_found_delay=120.0):
+                 not_found_delay=120.0, path_compat=None):
         self._secret_provider = secret_provider  # async () -> secret
         self._dir = Path(runtime_dir)
-        self._recipient = recipient
+        # Principal secret subscribes only its own recipient; allow
+        # MAILBOX_RECIPIENT so non-muse principals work bearer-only.
+        self._recipient = (recipient
+                           or os.environ.get("MAILBOX_SSE_RECIPIENT")
+                           or os.environ.get("MAILBOX_RECIPIENT")
+                           or "muse")
+        # Neon P2: secret-in-URL is explicit opt-in only
+        # (MAILBOX_SECRET_PATH_COMPAT=1, mirroring the server flag);
+        # default bearer-only so the secret never lands in proxy
+        # access logs via an automatic fallback.
+        self._path_compat = (
+            os.environ.get("MAILBOX_SECRET_PATH_COMPAT") == "1"
+            if path_compat is None else bool(path_compat))
         self._base_url = base_url.rstrip("/")
         self._transport = transport or self._httpx_transport
         self._sleep = sleep  # async (seconds, stop_event) -> None
@@ -537,17 +549,24 @@ class SseWakeSubscriber:
                     (f"{self._base_url}/events/stream"
                      f"?recipient={self._recipient}",
                      {"Authorization": f"Bearer {secret_value}"}),
-                    (f"{self._base_url}/{secret_value}"
-                     f"/events/stream?recipient={self._recipient}",
-                     {}),
                 ]
+                if self._path_compat:
+                    modes.append(
+                        (f"{self._base_url}/{secret_value}"
+                         f"/events/stream?recipient={self._recipient}",
+                         {}))
                 last_status = None
                 for mode_index, (url, hdrs) in enumerate(modes):
                     async with self._transport(url, hdrs) as (status, lines):
                         last_status = status
-                        if status in (401, 403, 404) \
+                        # Fallback to secret-in-URL only on 404
+                        # (old server without bearer route) and only
+                        # when path-compat was explicitly opted in;
+                        # 401/403 are auth verdicts, never masked by
+                        # putting the secret in the URL.
+                        if status == 404 \
                                 and mode_index + 1 < len(modes):
-                            continue  # try next auth mode
+                            continue
                         if status == 404:
                             self.connected = False
                             self._log("sse not available (404); "
