@@ -18,7 +18,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import (HTMLResponse, JSONResponse,
+from starlette.responses import (FileResponse, HTMLResponse, JSONResponse,
                                  PlainTextResponse, StreamingResponse)
 
 STORE = Path(os.environ.get("MAILBOX_STORE", "/data/mailbox.json"))
@@ -247,6 +247,22 @@ def _db():
             archived_at TEXT)""")
         conn.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,"
                      " v TEXT)")
+        # File attachments: metadata only; blobs live on disk volume.
+        conn.execute("""CREATE TABLE IF NOT EXISTS files(
+            id TEXT PRIMARY KEY, sender TEXT, recipient TEXT,
+            filename TEXT, size INTEGER, sha256 TEXT, content_type TEXT,
+            state TEXT, message_id TEXT, upload_token_hash TEXT,
+            upload_expires_at TEXT, download_token_hash TEXT,
+            download_expires_at TEXT, created_at TEXT, expires_at TEXT)""")
+        for idx in (
+            "CREATE INDEX IF NOT EXISTS idx_files_sender"
+            " ON files(sender, state, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_files_recipient"
+            " ON files(recipient, state, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_files_message"
+            " ON files(message_id)",
+        ):
+            conn.execute(idx)
         for idx in (
             "CREATE INDEX IF NOT EXISTS idx_msg_recipient"
             " ON messages(recipient, read, created_at)",
@@ -1202,7 +1218,8 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
                  act_as: str = "", command_id: str = "",
                  parent_id: str | None = None,
                  in_reply_to: str | None = None,
-                 thread_id: str | None = None) -> str:
+                 thread_id: str | None = None,
+                 attachment_ids: list | None = None) -> str:
     """Post a message to the mailbox. Sender is enforced server-side
     from the authenticated principal; 'sender' must match it (or be
     empty). Principal rizky may pass act_as=<persona> to send exactly
@@ -1212,7 +1229,11 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
     (alias in_reply_to) links this reply to an existing message.
     Optional thread_id joins a thread for the same participant pair and is
     scoped to that pair if already in use elsewhere. It must resolve to the
-    parent's thread if replying. Returns message and resolved thread ids."""
+    parent's thread if replying. Optional attachment_ids: ready files
+    from create_file_upload addressed to this recipient; each file
+    attaches to exactly one message. Recipients see attachment
+    metadata (file_id/filename/size/sha256) in list/get/ack and fetch
+    bytes via create_file_download. Returns message and thread ids."""
     principal = _current_principal.get()
     recipient = _norm_name(recipient)
     command_id = command_id.strip() if isinstance(command_id, str) else ""
@@ -1231,6 +1252,18 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
                 r"[A-Za-z0-9._:-]{1,64}(?:~[0-9a-f]{8}(?:-[1-9][0-9]*)?)*", thread_id.strip()):
             return json.dumps({"status": "invalid_thread", "code": 400})
         thread_id = thread_id.strip()
+    attach_ids = []
+    if attachment_ids is not None:
+        if (not isinstance(attachment_ids, list)
+                or len(attachment_ids) > 10):
+            return json.dumps({"status": "invalid_attachment",
+                               "code": 400})
+        for a in attachment_ids:
+            a = a.strip().lower() if isinstance(a, str) else ""
+            if not _FILE_ID_RE.fullmatch(a) or a in attach_ids:
+                return json.dumps({"status": "invalid_attachment",
+                                   "code": 400})
+            attach_ids.append(a)
     payload = [effective, recipient, subject, body]
     if parent_id:
         payload.append(parent_id)
@@ -1265,9 +1298,12 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
                      message_id)).fetchone():
                 message_id = uuid.uuid4().hex[:8]
         resolved_thread = resolved_thread or message_id
+        hash_parts = [effective, recipient, subject, body, parent_id,
+                      resolved_thread]
+        if attach_ids:
+            hash_parts.append(attach_ids)
         payload_hash = hashlib.sha256(json.dumps(
-            [effective, recipient, subject, body, parent_id, resolved_thread],
-            ensure_ascii=False).encode()).hexdigest()
+            hash_parts, ensure_ascii=False).encode()).hexdigest()
         if previous is not None:
             hashes = {payload_hash}
             if thread_id is None and "thread_id" not in previous:
@@ -1290,7 +1326,41 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
         if command_id:
             msg["command_id"] = command_id
             msg["_payload_hash"] = payload_hash
-        _timed_write(lambda: _insert_txn(conn, msg))
+        if attach_ids:
+            # Validate + claim + insert in one transaction under the
+            # DB lock: a file attaches to exactly one message, only
+            # from its sender to its recipient, only while ready.
+            now_iso = datetime.now(timezone.utc).isoformat()
+            metas = []
+            for fid in attach_ids:
+                row = conn.execute("SELECT * FROM files WHERE id=?",
+                                   (fid,)).fetchone()
+                if (not row or row["state"] != "ready"
+                        or row["sender"] != effective
+                        or row["recipient"] != recipient
+                        or row["message_id"] is not None
+                        or row["expires_at"] <= now_iso):
+                    return json.dumps(
+                        {"status": "invalid_attachment", "code": 400})
+                metas.append(_file_meta(row))
+            msg["attachments"] = metas
+            def _insert_with_files():
+                with conn:
+                    _insert_row(conn, msg)
+                    for fid in attach_ids:
+                        cur = conn.execute(
+                            "UPDATE files SET message_id=? WHERE id=?"
+                            " AND state='ready' AND message_id IS NULL",
+                            (message_id, fid))
+                        if cur.rowcount != 1:
+                            raise RuntimeError("attachment claim lost")
+            try:
+                _timed_write(_insert_with_files)
+            except RuntimeError:
+                return json.dumps({"status": "invalid_attachment",
+                                   "code": 400})
+        else:
+            _timed_write(lambda: _insert_txn(conn, msg))
     try:
         _publish_sse(msg)
     except Exception as exc:
@@ -1590,6 +1660,348 @@ def set_message_status(message_id: str, status: str) -> str:
     _timed_write(_do)
     return json.dumps(result)
 
+# --- File attachments (streaming, disk blobs, metadata-only SQLite) ---
+# Efficient by design: bytes never pass through MCP/base64/RAM/SQLite.
+# Upload/download are plain HTTP streaming endpoints guarded by a
+# short-lived per-file bearer token (only its SHA-256 is stored).
+# Blobs live in MAILBOX_FILES_DIR (default: <store dir>/files, mode
+# 700 dir / 600 files) on the same volume as the store. Foreign,
+# missing and expired files are indistinguishable (same 404/not_found)
+# on every file surface: no existence oracle.
+FILES_DIR = Path(os.environ.get("MAILBOX_FILES_DIR",
+                                str(STORE.parent / "files")))
+_FILE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_CONTENT_TYPE_RE = re.compile(r"[\w.+-]{1,64}/[\w.+-]{1,64}\Z")
+
+def _file_env_int(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+def _file_max_bytes():
+    return _file_env_int("MAILBOX_FILE_MAX_BYTES", 100 * 1024 * 1024)
+
+def _file_quota_bytes():
+    return _file_env_int("MAILBOX_FILE_QUOTA_BYTES", 1024 * 1024 * 1024)
+
+def _file_max_pending():
+    return _file_env_int("MAILBOX_FILE_MAX_PENDING", 20)
+
+def _file_token_ttl():
+    return _file_env_int("MAILBOX_FILE_TOKEN_TTL_SECONDS", 900)
+
+def _file_ttl_days():
+    return _file_env_int("MAILBOX_FILE_TTL_DAYS", 7)
+
+def _files_dir() -> Path:
+    d = Path(FILES_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+def _blob_path(file_id: str) -> Path:
+    # Server-derived only; file_id format is validated before use.
+    return _files_dir() / (file_id + ".bin")
+
+def _tmp_path(file_id: str) -> Path:
+    return _files_dir() / (file_id + ".part")
+
+def _sanitize_filename(name) -> str:
+    if not isinstance(name, str):
+        return ""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    base = "".join(c for c in base if 32 <= ord(c) != 127).replace('"', "").strip()
+    base = base.strip(". ")
+    if not base:
+        return ""
+    if len(base) > 180:
+        stem, dot, ext = base.rpartition(".")
+        base = (stem[:160] + dot + ext[:19]) if dot and ext else base[:180]
+    return base
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def _bearer(request) -> str:
+    auth = request.headers.get("authorization", "")
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+def _file_meta(row) -> dict:
+    return {"file_id": row["id"], "filename": row["filename"],
+            "size": row["size"], "sha256": row["sha256"],
+            "content_type": row["content_type"]}
+
+def _cleanup_expired_locked(conn, limit=20) -> int:
+    """Bounded lazy cleanup of expired pending/ready files. Caller
+    holds _db_lock; blob unlinks are single syscalls, no scanning."""
+    now = datetime.now(timezone.utc).isoformat()
+    rows = conn.execute(
+        "SELECT id FROM files WHERE"
+        " (state IN ('pending','uploading') AND upload_expires_at < ?)"
+        " OR (state='ready' AND expires_at < ?) LIMIT ?",
+        (now, now, max(0, min(int(limit or 0), 100)))).fetchall()
+    ids = [r[0] for r in rows if _FILE_ID_RE.fullmatch(r[0] or "")]
+    if not ids:
+        return 0
+    with conn:
+        conn.executemany("DELETE FROM files WHERE id=?",
+                         [(i,) for i in ids])
+    for i in ids:
+        for p in (_blob_path(i), _tmp_path(i)):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return len(ids)
+
+@mcp.tool()
+def cleanup_expired_files(limit: int = 20) -> str:
+    """Delete up to `limit` (max 100) expired file blobs + metadata.
+    Bounded housekeeping; also runs lazily on create_file_upload."""
+    with _db_lock:
+        n = _cleanup_expired_locked(_db(), limit)
+    return json.dumps({"status": "ok", "cleaned": n})
+
+@mcp.tool()
+def create_file_upload(recipient: str, filename: str, size: int,
+                       sha256: str,
+                       content_type: str = "application/octet-stream",
+                       sender: str = "", act_as: str = "") -> str:
+    """Reserve a streaming file upload to `recipient` (must be in your
+    send_to allowlist; sender enforced like post_message). Returns
+    file_id, upload_path and a one-time upload_token (15 min): PUT the
+    raw bytes to <mailbox origin><upload_path> with header
+    'Authorization: Bearer <upload_token>' (e.g. curl -T). Size and
+    SHA-256 are verified while streaming; mismatch discards the file.
+    Then post_message(..., attachment_ids=[file_id]). Bytes never go
+    through MCP."""
+    principal = _current_principal.get()
+    recipient = _norm_name(recipient)
+    effective = _effective_sender(principal, sender, act_as)
+    if effective is None or not effective or (principal is not None
+            and recipient not in _send_to_for(effective)):
+        return json.dumps({"status": "forbidden", "code": 403})
+    clean = _sanitize_filename(filename)
+    sha = sha256.strip().lower() if isinstance(sha256, str) else ""
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        size = -1
+    if not clean or not _SHA256_RE.fullmatch(sha) or size < 0:
+        return json.dumps({"status": "invalid_file", "code": 400})
+    if size > _file_max_bytes():
+        return json.dumps({"status": "too_large", "code": 413,
+                           "max_bytes": _file_max_bytes()})
+    ctype = content_type.strip().lower() \
+        if isinstance(content_type, str) else ""
+    if not _CONTENT_TYPE_RE.fullmatch(ctype):
+        ctype = "application/octet-stream"
+    try:
+        free = shutil.disk_usage(_files_dir()).free
+    except OSError:
+        free = 0
+    if free < size + 16 * 1024 * 1024:
+        return json.dumps({"status": "insufficient_storage",
+                           "code": 507})
+    now = datetime.now(timezone.utc)
+    token = secrets.token_urlsafe(32)
+    file_id = uuid.uuid4().hex
+    with _db_lock:
+        conn = _db()
+        _cleanup_expired_locked(conn, 20)
+        used, pending = conn.execute(
+            "SELECT COALESCE(SUM(size),0),"
+            " COALESCE(SUM(state IN ('pending','uploading')),0)"
+            " FROM files WHERE sender=? AND state IN"
+            " ('pending','uploading','ready') AND expires_at > ?",
+            (effective, now.isoformat())).fetchone()
+        if pending >= _file_max_pending():
+            return json.dumps({"status": "too_many_pending",
+                               "code": 429})
+        if used + size > _file_quota_bytes():
+            return json.dumps({"status": "quota_exceeded", "code": 413,
+                               "quota_bytes": _file_quota_bytes()})
+        expires = now + timedelta(seconds=_file_token_ttl())
+        with conn:
+            conn.execute(
+                "INSERT INTO files(id,sender,recipient,filename,size,"
+                "sha256,content_type,state,message_id,upload_token_hash,"
+                "upload_expires_at,created_at,expires_at)"
+                " VALUES(?,?,?,?,?,?,?,'pending',NULL,?,?,?,?)",
+                (file_id, effective, recipient, clean, size, sha, ctype,
+                 _token_hash(token), expires.isoformat(),
+                 now.isoformat(),
+                 (now + timedelta(days=_file_ttl_days())).isoformat()))
+    return json.dumps({
+        "status": "pending", "file_id": file_id,
+        "upload_path": f"/files/upload/{file_id}",
+        "upload_token": token, "expires_at": expires.isoformat(),
+        "max_bytes": _file_max_bytes(), "filename": clean,
+        "size": size, "sha256": sha})
+
+@mcp.tool()
+def create_file_download(file_id: str) -> str:
+    """Mint a short-lived (15 min) download token for a ready file
+    addressed to you. Returns download_path + download_token: GET
+    <mailbox origin><download_path> with 'Authorization: Bearer
+    <download_token>', then verify sha256. Foreign, missing and
+    expired files return the same not_found. A new token invalidates
+    the previous one; the token is reusable until expiry (range /
+    retry safe)."""
+    principal = _current_principal.get()
+    fid = file_id.strip().lower() if isinstance(file_id, str) else ""
+    not_found = json.dumps({"file_id": fid, "status": "not_found"})
+    if not _FILE_ID_RE.fullmatch(fid):
+        return not_found
+    now = datetime.now(timezone.utc)
+    token = secrets.token_urlsafe(32)
+    expires = now + timedelta(seconds=_file_token_ttl())
+    with _db_lock:
+        conn = _db()
+        row = conn.execute("SELECT * FROM files WHERE id=?",
+                           (fid,)).fetchone()
+        if (not row or row["state"] != "ready"
+                or row["expires_at"] <= now.isoformat()
+                or (principal is not None
+                    and row["recipient"] != principal["name"])):
+            return not_found
+        with conn:
+            conn.execute(
+                "UPDATE files SET download_token_hash=?,"
+                " download_expires_at=? WHERE id=? AND state='ready'",
+                (_token_hash(token), expires.isoformat(), fid))
+    out = _file_meta(row)
+    out.update(status="ready",
+               download_path=f"/files/download/{fid}",
+               download_token=token, expires_at=expires.isoformat())
+    return json.dumps(out)
+
+def _file_row(file_id):
+    with _db_lock:
+        return _db().execute("SELECT * FROM files WHERE id=?",
+                             (file_id,)).fetchone()
+
+def _not_found():
+    return JSONResponse({"error": "not_found"}, status_code=404)
+
+@mcp.custom_route("/files/upload/{file_id}", methods=["PUT"])
+async def file_upload(request: Request):
+    """Streaming PUT: chunks go straight to a temp file on the blob
+    volume with incremental SHA-256; the DB lock is never held while
+    streaming. Exactly one successful upload per reservation."""
+    fid = request.path_params.get("file_id", "").lower()
+    token = _bearer(request)
+    if not _FILE_ID_RE.fullmatch(fid) or not token:
+        return _not_found()
+    now = datetime.now(timezone.utc).isoformat()
+    with _db_lock:
+        conn = _db()
+        cur = conn.execute(
+            "UPDATE files SET state='uploading' WHERE id=?"
+            " AND state='pending' AND upload_token_hash=?"
+            " AND upload_expires_at > ?",
+            (fid, _token_hash(token), now))
+        conn.commit()
+        if cur.rowcount != 1:
+            return _not_found()
+        row = conn.execute("SELECT * FROM files WHERE id=?",
+                           (fid,)).fetchone()
+    declared, want_sha = row["size"], row["sha256"]
+    tmp = _tmp_path(fid)
+    total, digest, ok = 0, hashlib.sha256(), False
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > declared:
+                break
+            digest.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(fd, view):]
+        ok = (total == declared and digest.hexdigest() == want_sha)
+        if ok:
+            await asyncio.to_thread(os.fsync, fd)
+    except Exception:
+        # Client disconnect / stream error: reservation survives until
+        # its expiry so the sender can retry; temp bytes are dropped.
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        with _db_lock:
+            conn = _db()
+            conn.execute(
+                "UPDATE files SET state='pending' WHERE id=?"
+                " AND state='uploading'", (fid,))
+            conn.commit()
+        return JSONResponse({"error": "upload_interrupted"},
+                            status_code=400)
+    os.close(fd)
+    if not ok:
+        # Size/SHA mismatch or oversize: token consumed, file discarded.
+        tmp.unlink(missing_ok=True)
+        with _db_lock:
+            conn = _db()
+            conn.execute("DELETE FROM files WHERE id=?"
+                         " AND state='uploading'", (fid,))
+            conn.commit()
+        return JSONResponse({"error": "size_or_sha256_mismatch"},
+                            status_code=422)
+    os.replace(tmp, _blob_path(fid))
+    try:
+        os.chmod(_blob_path(fid), 0o600)
+    except OSError:
+        pass
+    ready_expires = (datetime.now(timezone.utc)
+                     + timedelta(days=_file_ttl_days())).isoformat()
+    with _db_lock:
+        conn = _db()
+        cur = conn.execute(
+            "UPDATE files SET state='ready', upload_token_hash=NULL,"
+            " expires_at=? WHERE id=? AND state='uploading'",
+            (ready_expires, fid))
+        conn.commit()
+        if cur.rowcount != 1:
+            _blob_path(fid).unlink(missing_ok=True)
+            return _not_found()
+        row = conn.execute("SELECT * FROM files WHERE id=?",
+                           (fid,)).fetchone()
+    out = _file_meta(row)
+    out.update(status="ready", expires_at=ready_expires)
+    return JSONResponse(out)
+
+@mcp.custom_route("/files/download/{file_id}", methods=["GET"])
+async def file_download(request: Request):
+    """Streaming GET via FileResponse (sendfile + Range). Forced
+    attachment download, nosniff; foreign/missing/expired/wrong-token
+    are the same 404."""
+    fid = request.path_params.get("file_id", "").lower()
+    token = _bearer(request)
+    if not _FILE_ID_RE.fullmatch(fid) or not token:
+        return _not_found()
+    row = _file_row(fid)
+    now = datetime.now(timezone.utc).isoformat()
+    if (not row or row["state"] != "ready"
+            or not row["download_token_hash"]
+            or not hmac.compare_digest(row["download_token_hash"],
+                                       _token_hash(token))
+            or (row["download_expires_at"] or "") <= now
+            or row["expires_at"] <= now
+            or not _blob_path(fid).is_file()):
+        return _not_found()
+    return FileResponse(
+        _blob_path(fid), media_type="application/octet-stream",
+        filename=row["filename"],
+        headers={"X-Content-Type-Options": "nosniff",
+                 "Cache-Control": "no-store",
+                 "X-Mailbox-Sha256": row["sha256"]})
+
 # --- Slack MCP bridge (rizeva, bot identity only) ---
 # Any agent with the MCP URL (secret path = API key) can post/read Slack
 # without a signed-in session. Bot token only: posts appear as the
@@ -1695,6 +2107,14 @@ def _principal_allows(principal: dict, rpc) -> bool:
         return (effective is not None
                 and _norm_name(args.get("recipient", ""))
                 in _send_to_for(effective))
+    if tool == "create_file_upload":
+        effective = _effective_sender(
+            principal, args.get("sender", ""), args.get("act_as", ""))
+        return (effective is not None
+                and _norm_name(args.get("recipient", ""))
+                in _send_to_for(effective))
+    if tool in ("create_file_download", "cleanup_expired_files"):
+        return True  # tools enforce per-file ownership, oracle-free
     if tool == "command_status":
         return True  # tool itself restricts to own commands
     if tool in ("ack_message", "ack_messages", "set_message_status",
@@ -1760,7 +2180,8 @@ class _EventsMiddleware:
                     scope, receive, send)
         _principal_token = _current_principal.set(principal)
         try:
-            if path != "/healthz" and TOKEN and not principal:
+            if (path != "/healthz" and not path.startswith("/files/")
+                        and TOKEN and not principal):
                 auth = headers.get("authorization", "")
                 presented = auth[7:] if auth.lower().startswith("bearer ") \
                     else headers.get("x-api-key", "")
