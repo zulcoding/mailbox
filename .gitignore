@@ -1,0 +1,12 @@
+*.env
+mailbox.env
+*.json.store
+mailbox.json
+mailbox.db*
+.event_subscriptions.json
+.slack_*
+__pycache__/
+*.pyc
+.venv/
+tmp/
+*.bak*

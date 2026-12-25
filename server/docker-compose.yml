@@ -1,0 +1,49 @@
+# Mailbox MCP — halotec deploy (mirrors luma-relay Traefik label pattern).
+# Secrets stay on the host in ./mailbox.env (mode 600):
+#   MAILBOX_PATH_SECRET=<unguessable>
+#   MAILBOX_TOKEN=<unguessable>
+services:
+  mailbox-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mailbox-mcp:latest
+    container_name: mailbox-mcp
+    restart: unless-stopped
+    env_file:
+      - ./mailbox.env
+    environment:
+      PORT: "8765"
+      MAILBOX_STORE: "/data/mailbox.json"
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - mailbox-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,rw,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - dokploy-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=dokploy-network"
+      - "traefik.http.middlewares.mailbox-https.redirectscheme.scheme=https"
+      - "traefik.http.routers.mailbox-http.rule=Host(`mailbox.halotec.my.id`)"
+      - "traefik.http.routers.mailbox-http.entrypoints=web"
+      - "traefik.http.routers.mailbox-http.middlewares=mailbox-https"
+      - "traefik.http.routers.mailbox-websecure.rule=Host(`mailbox.halotec.my.id`)"
+      - "traefik.http.routers.mailbox-websecure.entrypoints=websecure"
+      - "traefik.http.routers.mailbox-websecure.tls.certresolver=letsencrypt"
+      - "traefik.http.services.mailbox-mcp.loadbalancer.server.port=8765"
+
+volumes:
+  mailbox-data:
+
+networks:
+  dokploy-network:
+    external: true
