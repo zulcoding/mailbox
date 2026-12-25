@@ -75,7 +75,16 @@ ack = json.loads(mod.ack_message("unread01"))
 assert ack["status"] == "acked" and ack["acked_by"] == "muse", ack
 assert ack["message"]["body"] == "hello", ack  # R13 ack-fetch
 batch = json.loads(mod.ack_messages(["unread01", "nope1234", "fordot01"]))
-assert [b["status"] for b in batch] == ["acked", "not_found", "forbidden"], batch
+assert [b["status"] for b in batch] == ["acked", "not_found", "not_found"], batch
+# oracle: foreign (fordot01, recipient dot) == missing shape; no mutation
+assert batch[1] == {"id": "nope1234", "status": "not_found"}
+assert batch[2] == {"id": "fordot01", "status": "not_found"}
+st_foreign = json.loads(mod.set_message_status("fordot01", "done"))
+assert st_foreign == {"id": "fordot01", "status": "not_found"}, st_foreign
+as_principal("dot")
+fordot = json.loads(mod.get_message("fordot01"))
+assert not fordot.get("read") and "status" not in fordot, fordot
+as_principal("muse")
 st = json.loads(mod.set_message_status("unread01", "done"))
 assert st["status"] == "done", st
 cs = json.loads(mod.command_status("cmd-1"))
@@ -217,7 +226,7 @@ assert "mixedcase1" not in [m["id"] for m in arch_unread]
 print("archive mixed-case recipient/sender ok")
 
 # scoped ACK contract: middleware must not transport-403 missing/foreign
-# ids; the tool returns per-id not_found/forbidden instead.
+# ids; the tool returns per-id uniform not_found instead.
 def _rpc(tool, args):
     return {"method": "tools/call",
             "params": {"name": tool, "arguments": args}}
@@ -238,9 +247,9 @@ _foreign_ack = json.loads(mod.ack_message("fordot01"))
 assert _foreign_ack["status"] == "not_found", _foreign_ack
 assert "message" not in _foreign_ack, _foreign_ack
 assert json.loads(mod.set_message_status(
-    "fordot01", "done"))["status"] == "forbidden"
+    "fordot01", "done")) == {"id": "fordot01", "status": "not_found"}
 # foreign message untouched by scoped ack attempts
 assert json.loads(mod.list_inbox("muse", unread_only=False,
                                  sender="muse", limit=50)) is not None
-print("scoped ack not_found/forbidden contract ok")
+print("scoped ack uniform not_found contract ok")
 print("R12 ALL PASS")

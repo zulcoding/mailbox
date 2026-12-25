@@ -580,5 +580,103 @@ class CompatTests(unittest.TestCase):
         self.assertNotIn("abc123", s)
 
 
+class SseSubscriberTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parse_dedupe_wake_files_no_secret(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            logs = []
+
+            async def provider():
+                return "FAKESECRET"
+
+            sub = mc.SseWakeSubscriber(provider, td,
+                                       log_fn=logs.append)
+            payload = json.dumps({"message_id": "abc12345",
+                                  "recipient": "muse", "sender": "varza",
+                                  "created_at": "2026-12-25T14:00:00+00:00"})
+            self.assertTrue(sub.handle_event("message", payload))
+            self.assertFalse(sub.handle_event("message", payload))  # dupe
+            self.assertFalse(sub.handle_event("ready", payload))
+            self.assertFalse(sub.handle_event("message", "not json"))
+            events = (Path(td) / "events.jsonl").read_text().splitlines()
+            self.assertEqual(len(events), 1)
+            rec = json.loads(events[0])
+            self.assertEqual(rec["message_id"], "abc12345")
+            self.assertEqual(rec["sender"], "varza")
+            latest = json.loads((Path(td) / "latest.json").read_text())
+            self.assertEqual(latest["message_id"], "abc12345")
+            for name in ("events.jsonl", "latest.json"):
+                mode = (Path(td) / name).stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, name)
+                self.assertNotIn("FAKESECRET",
+                                 (Path(td) / name).read_text())
+            st = sub.status()
+            self.assertEqual(st["sse_events_seen"], 1)
+            self.assertIsNotNone(st["sse_last_event_at"])
+            # dedupe survives restart via events.jsonl tail
+            sub2 = mc.SseWakeSubscriber(provider, td)
+            self.assertFalse(sub2.handle_event("message", payload))
+
+    async def test_reconnect_backoff_and_404_degrade(self):
+        import contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            attempts = []
+            waits = []
+            stop = asyncio.Event()
+            lines_ok = [
+                "event: ready", 'data: {"recipient": "muse"}', "",
+                ": heartbeat",
+                "event: message",
+                'data: {"message_id": "m1", "recipient": "muse", '
+                '"sender": "varza", "created_at": "t"}', "",
+                "event: message",
+                'data: {"message_id": "m1", "recipient": "muse", '
+                '"sender": "varza", "created_at": "t"}', "",
+            ]
+            script = [(404, []), (404, []), (500, []), (200, lines_ok)]
+
+            @contextlib.asynccontextmanager
+            async def transport(url, headers=None):
+                attempts.append((url, headers or {}))
+                status, lines = script[len(attempts) - 1]
+
+                async def gen():
+                    for line in lines:
+                        yield line
+                yield status, gen()
+
+            async def fake_sleep(seconds, stop_event):
+                waits.append(seconds)
+                if len(waits) >= 3:
+                    stop_event.set()
+
+            async def provider():
+                return "FAKESECRET"
+
+            sub = mc.SseWakeSubscriber(
+                provider, td, transport=transport, sleep=fake_sleep,
+                backoff_base=1.0, backoff_cap=60.0, not_found_delay=120.0)
+            await asyncio.wait_for(sub.run(stop), 5)
+            self.assertEqual(len(attempts), 4)
+            # bearer first (no secret in URL), secret-path fallback
+            self.assertNotIn("FAKESECRET", attempts[0][0])
+            self.assertEqual(attempts[0][1].get("Authorization"),
+                             "Bearer FAKESECRET")
+            self.assertIn("/FAKESECRET/events/stream", attempts[1][0])
+            # 404 slow retry, then backoff 1s, reset after connect
+            self.assertEqual(waits, [120.0, 1.0, 1.0])
+            self.assertEqual(sub.events_seen, 1)  # dupe m1 deduped
+            self.assertFalse(sub.connected)
+            self.assertGreaterEqual(sub.reconnects, 1)
+
+    async def test_core_status_sse_fields(self):
+        core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
+                             session_factory=FakeFactory())
+        st = core.status()
+        self.assertFalse(st["sse_connected"])
+        self.assertIsNone(st["sse_last_event_at"])
+        self.assertEqual(st["sse_reconnects"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

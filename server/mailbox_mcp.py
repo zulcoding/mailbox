@@ -18,7 +18,8 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.responses import (HTMLResponse, JSONResponse,
+                                 PlainTextResponse, StreamingResponse)
 
 STORE = Path(os.environ.get("MAILBOX_STORE", "/data/mailbox.json"))
 # Slack bridge: webhook URL lives only in env or this mode-600 file on the
@@ -641,6 +642,176 @@ def _notify_event_subscribers(msg: dict) -> None:
         threading.Thread(target=_deliver_event, args=(sub, event),
                          daemon=True).start()
 
+# --- SSE event stream (2026-12-25, Rizky approved) ---
+# Additive to webhook events: GET /<secret>/events/stream?recipient=<name>
+# Auth identical to the MCP endpoint (secret path primary; principal
+# secret may watch only itself; admin secret any recipient; TOKEN gate
+# if presented/required). In-process pub/sub: replicas=1 only, events
+# are best-effort (a disconnected subscriber misses events; poll/list
+# stays the source of truth). Payload carries message_id, recipient,
+# sender, created_at only -- never subject/body/secret/token.
+SSE_MAX_SUBSCRIBERS_PER_RECIPIENT = 8
+SSE_QUEUE_MAX = 64
+_sse_subscribers: dict[str, set] = {}
+_sse_lock = threading.Lock()
+
+class _SseSubscriber:
+    __slots__ = ("recipient", "queue", "loop", "closed")
+
+    def __init__(self, recipient: str, loop):
+        self.recipient = recipient
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=SSE_QUEUE_MAX)
+        self.loop = loop
+        self.closed = False
+
+def _sse_register(sub: _SseSubscriber) -> bool:
+    """False when the per-recipient cap is already reached."""
+    with _sse_lock:
+        subs = _sse_subscribers.setdefault(sub.recipient, set())
+        if len(subs) >= SSE_MAX_SUBSCRIBERS_PER_RECIPIENT:
+            return False
+        subs.add(sub)
+        return True
+
+def _sse_unregister(sub: _SseSubscriber) -> None:
+    with _sse_lock:
+        subs = _sse_subscribers.get(sub.recipient)
+        if subs is not None:
+            subs.discard(sub)
+            if not subs:
+                del _sse_subscribers[sub.recipient]
+
+def _sse_offer(sub: _SseSubscriber, payload: dict) -> None:
+    """Runs in the subscriber's event loop. A slow consumer whose
+    bounded queue is full is dropped (closed + unregistered), never
+    allowed to block post_message."""
+    if sub.closed:
+        return
+    try:
+        sub.queue.put_nowait(payload)
+    except asyncio.QueueFull:
+        sub.closed = True
+        _sse_unregister(sub)
+        while not sub.queue.empty():
+            sub.queue.get_nowait()
+        sub.queue.put_nowait(None)  # wake the generator to exit
+
+def _publish_sse(msg: dict) -> None:
+    with _sse_lock:
+        subs = list(_sse_subscribers.get(msg["recipient"], ()))
+    if not subs:
+        return
+    payload = {"message_id": msg["id"], "recipient": msg["recipient"],
+               "sender": msg["sender"], "created_at": msg["created_at"]}
+    for sub in subs:
+        try:
+            sub.loop.call_soon_threadsafe(_sse_offer, sub, payload)
+        except RuntimeError:  # subscriber loop already closed
+            sub.closed = True
+            _sse_unregister(sub)
+
+def _sse_heartbeat_seconds() -> float:
+    try:
+        return max(0.05, float(os.environ.get(
+            "MAILBOX_SSE_HEARTBEAT_SECONDS", "25")))
+    except ValueError:
+        return 25.0
+
+async def _sse_stream(sub: _SseSubscriber):
+    try:
+        yield ("event: ready\ndata: "
+               + json.dumps({"recipient": sub.recipient}) + "\n\n")
+        while not sub.closed:
+            try:
+                payload = await asyncio.wait_for(
+                    sub.queue.get(), _sse_heartbeat_seconds())
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+                continue
+            if payload is None:  # dropped as slow consumer
+                break
+            yield ("event: message\ndata: "
+                   + json.dumps(payload) + "\n\n")
+    finally:
+        sub.closed = True
+        _sse_unregister(sub)
+
+def _sse_authenticate(secret_part, recipient: str, headers: dict):
+    """Shared auth semantics with the MCP endpoint (Dot R1 P2):
+    - Bearer at /events/stream: principal secret = own recipient only;
+      TOKEN = admin (only when ADMIN_ENABLED, same as /mcp).
+    - Secret-in-URL /<secret>/events/stream: admin secret mirrors
+      MCP_PATH (ADMIN_ENABLED required); principal secret ONLY when
+      MAILBOX_SECRET_PATH_COMPAT=1, otherwise uniform 404 exactly like
+      an unknown secret (no oracle, no expanded transport authority).
+    - TOKEN gate mirrors MCP for the admin path (presented-wrong or
+      required-missing = 401; authenticated principals exempt).
+    Returns (status, principal_or_None); 200 = allowed."""
+    auth = headers.get("authorization", "")
+    bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
+    if secret_part is None:  # /events/stream, bearer only
+        if not bearer:
+            return 401, None
+        for cand in PRINCIPAL_PATHS.values():
+            if hmac.compare_digest(bearer, cand["secret"]):
+                if recipient != cand["name"]:
+                    return 403, None
+                return 200, cand
+        if ADMIN_ENABLED and TOKEN and hmac.compare_digest(bearer, TOKEN):
+            return 200, None
+        return 401, None
+    principal = None
+    for cand in PRINCIPAL_PATHS.values():
+        if hmac.compare_digest(secret_part, cand["secret"]):
+            principal = cand
+            break
+    is_admin = bool(SECRET) and hmac.compare_digest(secret_part, SECRET)
+    if principal is None and not is_admin:
+        return 404, None
+    if principal is not None and not SECRET_PATH_COMPAT:
+        return 404, None  # bearer-only default, uniform with unknown
+    if is_admin and not ADMIN_ENABLED:
+        return 403, None  # legacy admin retired, same as MCP path
+    if principal is not None and recipient != principal["name"]:
+        return 403, None
+    if TOKEN and principal is None:
+        presented = bearer or headers.get("x-api-key", "")
+        required = os.environ.get("MAILBOX_TOKEN_REQUIRED") == "1"
+        if (presented and not hmac.compare_digest(presented, TOKEN)) \
+                or (required and not presented):
+            return 401, None
+    return 200, principal
+
+async def _handle_sse(scope, receive, send, headers: dict) -> None:
+    parts = scope["path"].strip("/").split("/")
+    secret_part = (urllib.parse.unquote(parts[0])
+                   if len(parts) == 3 else None)
+    query = urllib.parse.parse_qs(
+        scope.get("query_string", b"").decode("utf-8", "replace"))
+    recipient = _norm_name((query.get("recipient") or [""])[0])
+    status, _principal = _sse_authenticate(secret_part, recipient, headers)
+    if status != 200:
+        error = {401: "unauthorized", 403: "forbidden"}.get(
+            status, "not_found")
+        return await JSONResponse({"error": error}, status_code=status)(
+            scope, receive, send)
+    if scope["method"] != "GET":
+        return await JSONResponse({"error": "method_not_allowed"},
+                                  status_code=405)(scope, receive, send)
+    if not re.fullmatch(r"[a-z0-9._-]{1,64}", recipient):
+        return await JSONResponse({"error": "invalid_recipient"},
+                                  status_code=400)(scope, receive, send)
+    sub = _SseSubscriber(recipient, asyncio.get_running_loop())
+    if not _sse_register(sub):
+        return await JSONResponse({"error": "too_many_subscribers"},
+                                  status_code=429)(scope, receive, send)
+    response = StreamingResponse(
+        _sse_stream(sub), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache",
+                 "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
+    await response(scope, receive, send)
+
 class _RpcError(Exception):
     def __init__(self, code: int, message: str, data: dict | None = None):
         self.code, self.message, self.data = code, message, data
@@ -1142,6 +1313,10 @@ def post_message(sender: str, recipient: str, subject: str, body: str,
             msg["_payload_hash"] = payload_hash
         _timed_write(lambda: _insert_txn(conn, msg))
     try:
+        _publish_sse(msg)
+    except Exception as exc:
+        print(f"sse: publish failed err={type(exc).__name__}", flush=True)
+    try:
         _notify_event_subscribers(msg)
     except Exception as exc:
         print(f"mcp-events: notify failed err={type(exc).__name__}",
@@ -1347,11 +1522,10 @@ def _ack_many(message_ids, *, include_message=False):
                         if (principal is not None and _norm_name(
                                 am.get("recipient", ""))
                                 != principal["name"]):
+                            # Uniform not_found: foreign ids must not
+                            # be distinguishable from missing (oracle).
                             results.append(json.dumps(
-                                {"id": message_id, "status": "not_found"}
-                                if include_message else
-                                {"id": message_id, "status": "forbidden",
-                                 "code": 403}))
+                                {"id": message_id, "status": "not_found"}))
                         else:
                             res = {"id": message_id, "status": "acked",
                                    "acked_by": am.get("acked_by"),
@@ -1367,10 +1541,7 @@ def _ack_many(message_ids, *, include_message=False):
                 if (principal is not None and _norm_name(
                         m.get("recipient", "")) != principal["name"]):
                     results.append(json.dumps(
-                        {"id": message_id, "status": "not_found"}
-                        if include_message else
-                        {"id": message_id, "status": "forbidden",
-                         "code": 403}))
+                        {"id": message_id, "status": "not_found"}))
                     continue
                 if not m.get("read") or not m.get("acked_at") \
                         or not m.get("acked_by"):
@@ -1411,7 +1582,7 @@ def set_message_status(message_id: str, status: str) -> str:
                     return
                 am = json.loads(arch[0])
                 if principal is not None and _norm_name(am.get("recipient", "")) != principal["name"]:
-                    result.update(id=message_id, status="forbidden", code=403)
+                    result.update(id=message_id, status="not_found")
                     return
                 if am.get("status") != status or not am.get("status_at") or not am.get("status_by"):
                     am.update(status=status, status_by=principal["name"] if principal else "admin",
@@ -1425,7 +1596,7 @@ def set_message_status(message_id: str, status: str) -> str:
                 return
             m = _row_msg(row)
             if principal is not None and _norm_name(m.get("recipient", "")) != principal["name"]:
-                result.update(id=message_id, status="forbidden", code=403)
+                result.update(id=message_id, status="not_found")
                 return
             if m.get("status") != status or not m.get("status_at") or not m.get("status_by"):
                 m.update(status=status, status_by=principal["name"] if principal else "admin",
@@ -1545,9 +1716,9 @@ def _principal_allows(principal: dict, rpc) -> bool:
         return True  # tool itself restricts to own commands
     if tool in ("ack_message", "ack_messages", "set_message_status",
                 "get_message"):
-        # Let the tool enforce per-id ownership: it returns
-        # not_found/forbidden per id (bridge ack contract maps
-        # forbidden -> 404). Rejecting here turned missing/foreign
+        # Let the tool enforce per-id ownership: it returns uniform
+        # not_found per id for foreign and missing alike (bridge ack
+        # contract maps that to 404). Rejecting here turned missing/foreign
         # ids into a transport 403, poisoning bridge ack_states with
         # unknown 502/409 (Gemini R9 P2). No data leaks: the tool
         # never mutates or reveals foreign messages.
@@ -1569,6 +1740,10 @@ class _EventsMiddleware:
         path, method = scope["path"], scope["method"]
         headers = {k.decode().lower(): v.decode()
                    for k, v in scope.get("headers", [])}
+        # SSE stream: /<secret>/events/stream (additive; MCP untouched)
+        _seg = path.strip("/").split("/")
+        if _seg[-2:] == ["events", "stream"] and len(_seg) in (2, 3):
+            return await _handle_sse(scope, receive, send, headers)
         principal = None
         if SECRET_PATH_COMPAT:
             principal = PRINCIPAL_PATHS.get(path)

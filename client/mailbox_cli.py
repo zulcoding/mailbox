@@ -405,6 +405,196 @@ async def _raw_session_factory(url):
         yield s
 
 
+class SseWakeSubscriber:
+    """Outbound SSE subscription (recipient=muse) feeding a wake file.
+
+    Holds the in-memory secret only (never disk/argv/log). On each
+    message event appends a deduped record to events.jsonl and rewrites
+    latest.json in the daemon runtime dir (mode 600). Reconnects with
+    capped exponential backoff; a server without SSE (404) degrades
+    gracefully with a slow retry. Events are best-effort wake hints;
+    list_inbox stays the source of truth."""
+
+    def __init__(self, secret_provider, runtime_dir, recipient="muse",
+                 base_url="https://mailbox.halotec.my.id",
+                 transport=None, sleep=None, log_fn=None,
+                 backoff_base=1.0, backoff_cap=60.0,
+                 not_found_delay=120.0):
+        self._secret_provider = secret_provider  # async () -> secret
+        self._dir = Path(runtime_dir)
+        self._recipient = recipient
+        self._base_url = base_url.rstrip("/")
+        self._transport = transport or self._httpx_transport
+        self._sleep = sleep  # async (seconds, stop_event) -> None
+        self._log = log_fn or (lambda msg: None)
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        self._not_found_delay = not_found_delay
+        self.connected = False
+        self.last_event_at = None
+        self.reconnects = 0
+        self.events_seen = 0
+        self._seen_ids = []
+        self._seen_set = set()
+        self._load_seen()
+
+    # -- wake file -------------------------------------------------
+    def _load_seen(self):
+        try:
+            lines = (self._dir / "events.jsonl").read_text().splitlines()
+        except OSError:
+            return
+        for line in lines[-500:]:
+            try:
+                mid = json.loads(line).get("message_id")
+            except ValueError:
+                continue
+            if isinstance(mid, str) and mid not in self._seen_set:
+                self._seen_set.add(mid)
+                self._seen_ids.append(mid)
+
+    def _record(self, payload) -> bool:
+        """Append one deduped wake record. True if newly recorded."""
+        if not isinstance(payload, dict):
+            return False
+        mid = payload.get("message_id")
+        if not isinstance(mid, str) or not mid or mid in self._seen_set:
+            return False
+        record = {"message_id": mid,
+                  "recipient": payload.get("recipient"),
+                  "sender": payload.get("sender"),
+                  "created_at": payload.get("created_at"),
+                  "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        _ensure_runtime(self._dir)
+        events_path = self._dir / "events.jsonl"
+        try:
+            if events_path.stat().st_size > 1024 * 1024:
+                os.replace(events_path, self._dir / "events.jsonl.1")
+        except OSError:
+            pass
+        fd = os.open(events_path,
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(record) + "\n")
+        tmp = self._dir / "latest.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(record) + "\n")
+        os.replace(tmp, self._dir / "latest.json")
+        self._seen_set.add(mid)
+        self._seen_ids.append(mid)
+        if len(self._seen_ids) > 1000:  # bound dedupe memory
+            for old in self._seen_ids[:500]:
+                self._seen_set.discard(old)
+            self._seen_ids = self._seen_ids[500:]
+        self.events_seen += 1
+        self.last_event_at = record["received_at"]
+        return True
+
+    def handle_event(self, event_name, data_text) -> bool:
+        if event_name != "message":
+            return False
+        try:
+            payload = json.loads(data_text)
+        except ValueError:
+            return False
+        return self._record(payload)
+
+    def status(self):
+        return {"sse_connected": self.connected,
+                "sse_last_event_at": self.last_event_at,
+                "sse_reconnects": self.reconnects,
+                "sse_events_seen": self.events_seen}
+
+    # -- transport -------------------------------------------------
+    @contextlib.asynccontextmanager
+    async def _httpx_transport(self, url, headers=None):
+        import httpx
+        hdrs = {"Accept": "text/event-stream"}
+        hdrs.update(headers or {})
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(15, read=90)) as client:
+            async with client.stream("GET", url, headers=hdrs) as resp:
+                yield resp.status_code, resp.aiter_lines()
+
+    async def _wait(self, seconds, stop_event):
+        if self._sleep is not None:
+            await self._sleep(seconds, stop_event)
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), seconds)
+
+    async def run(self, stop_event):
+        backoff = self._backoff_base
+        iteration = 0
+        while not stop_event.is_set():
+            iteration += 1
+            secret_value = None
+            slow_waited = False
+            try:
+                secret_value = await self._secret_provider()
+                modes = [
+                    (f"{self._base_url}/events/stream"
+                     f"?recipient={self._recipient}",
+                     {"Authorization": f"Bearer {secret_value}"}),
+                    (f"{self._base_url}/{secret_value}"
+                     f"/events/stream?recipient={self._recipient}",
+                     {}),
+                ]
+                last_status = None
+                for mode_index, (url, hdrs) in enumerate(modes):
+                    async with self._transport(url, hdrs) as (status, lines):
+                        last_status = status
+                        if status in (401, 403, 404) \
+                                and mode_index + 1 < len(modes):
+                            continue  # try next auth mode
+                        if status == 404:
+                            self.connected = False
+                            self._log("sse not available (404); "
+                                      "slow retry")
+                            await self._wait(self._not_found_delay,
+                                             stop_event)
+                            slow_waited = True
+                            break
+                        if status != 200:
+                            raise RuntimeError(f"sse HTTP {status}")
+                        self.connected = True
+                        if iteration > 1:
+                            self.reconnects += 1
+                        self._log("sse connected")
+                        event_name, data_lines = None, []
+                        async for line in lines:
+                            backoff = self._backoff_base  # healthy
+                            if stop_event.is_set():
+                                break
+                            if line.startswith(":"):
+                                continue  # heartbeat comment
+                            if line.startswith("event:"):
+                                event_name = line[6:].strip()
+                            elif line.startswith("data:"):
+                                data_lines.append(line[5:].strip())
+                            elif line == "":
+                                if data_lines:
+                                    self.handle_event(
+                                        event_name,
+                                        "\n".join(data_lines))
+                                event_name, data_lines = None, []
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._log("sse error "
+                          f"{type(exc).__name__}: "
+                          f"{_sanitize(exc, secret_value)}")
+            finally:
+                self.connected = False
+            if stop_event.is_set():
+                break
+            if not slow_waited:
+                await self._wait(backoff, stop_event)
+                backoff = min(self._backoff_cap, backoff * 2)
+
+
 class DaemonCore:
     """One secret fetch, one reused MCP session, serialized calls."""
 
@@ -429,15 +619,19 @@ class DaemonCore:
         self._session = None
         self._stack = None
         self._lock = asyncio.Lock()
+        self._secret_lock = asyncio.Lock()
         self._last_ok = 0.0
         self.warmup_done = False
+        self.sse = None  # SseWakeSubscriber, attached by serve_daemon
 
     async def ensure_secret(self):
-        if self._secret is None:
-            self.ssh_fetch_count += 1
-            self._secret = await asyncio.to_thread(self._secret_provider)
-            self._log(f"ssh_fetch_ok count={self.ssh_fetch_count}")
-        return self._secret
+        async with self._secret_lock:
+            if self._secret is None:
+                self.ssh_fetch_count += 1
+                self._secret = await asyncio.to_thread(
+                    self._secret_provider)
+                self._log(f"ssh_fetch_ok count={self.ssh_fetch_count}")
+            return self._secret
 
     async def ensure_session(self):
         if self._session is not None:
@@ -561,14 +755,20 @@ class DaemonCore:
                     raise
 
     def status(self):
-        return {"ok": True, "pid": os.getpid(),
-                "uptime_s": round(time.time() - self.started_at, 1),
-                "ssh_fetch_count": self.ssh_fetch_count,
-                "session_connected": self._session is not None,
-                "session_inits": self.session_inits,
-                "reconnects": self.reconnects, "calls": self.calls,
-                "transport": "unix",
-                "warmup_done": self.warmup_done}
+        st = {"ok": True, "pid": os.getpid(),
+              "uptime_s": round(time.time() - self.started_at, 1),
+              "ssh_fetch_count": self.ssh_fetch_count,
+              "session_connected": self._session is not None,
+              "session_inits": self.session_inits,
+              "reconnects": self.reconnects, "calls": self.calls,
+              "transport": "unix",
+              "warmup_done": self.warmup_done}
+        if self.sse is not None:
+            st.update(self.sse.status())
+        else:
+            st.update({"sse_connected": False, "sse_last_event_at": None,
+                       "sse_reconnects": 0, "sse_events_seen": 0})
+        return st
 
 
 def _uid_authorized(uid) -> bool:
@@ -679,9 +879,21 @@ async def serve_daemon(d=None, core=None):
                 f"ssh_fetch_count={core.ssh_fetch_count}")
     finally:
         core.warmup_done = True
+    # SSE wake subscription (best-effort; MAILBOX_DAEMON_SSE=0 disables).
+    sse_task = None
+    if os.environ.get("MAILBOX_DAEMON_SSE") != "0":
+        if core.sse is None:
+            core.sse = SseWakeSubscriber(
+                core.ensure_secret, d,
+                log_fn=lambda m: _log(d, m))
+        sse_task = asyncio.create_task(core.sse.run(stop_event))
     try:
         await stop_event.wait()
     finally:
+        if sse_task is not None:
+            sse_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sse_task
         server.close()
         with contextlib.suppress(Exception):
             await server.wait_closed()
