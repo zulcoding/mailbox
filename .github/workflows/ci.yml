@@ -23,8 +23,23 @@ jobs:
       - name: Client daemon tests (temp fixtures only)
         working-directory: client
         run: python -m unittest test_mailbox_daemon -v
-      - name: Secret scan (bounded patterns, no private values)
+      - name: Secret scan self-test (synthetic token must reject without leaking)
         run: |
-          ! grep -RInE '(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bap]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|whsec_[A-Za-z0-9+/=]{24,})' \
-            --exclude-dir=.git . || { echo "possible secret pattern found"; exit 1; }
-          echo "secret scan clean"
+          set +e
+          tmp="$(mktemp -d)"
+          # Synthetic token built at runtime; no literal secret in the repo.
+          printf 'gh''p_%s\n' "$(printf 'A%.0s' $(seq 1 24))" > "$tmp/fixture.txt"
+          out="$(bash scripts/secret_scan.sh "$tmp" 2>&1)"; rc=$?
+          echo "$out"
+          if [ "$rc" -ne 1 ]; then echo "self-test: expected reject exit 1, got $rc"; exit 1; fi
+          case "$out" in
+            *gh''p_*) echo "self-test: scanner leaked match content"; exit 1 ;;
+          esac
+          clean="$(mktemp -d)"; echo "nothing here" > "$clean/ok.txt"
+          bash scripts/secret_scan.sh "$clean"; rc=$?
+          if [ "$rc" -ne 0 ]; then echo "self-test: expected clean exit 0, got $rc"; exit 1; fi
+          bash scripts/secret_scan.sh "$tmp/does-not-exist"; rc=$?
+          if [ "$rc" -lt 2 ]; then echo "self-test: scanner error must fail closed >=2, got $rc"; exit 1; fi
+          echo "secret scan self-test ok (reject-no-leak, clean, error-fail-closed)"
+      - name: Secret scan (bounded patterns, quiet, no private values)
+        run: bash scripts/secret_scan.sh .
