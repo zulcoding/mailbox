@@ -989,6 +989,58 @@ async def _handle_events_method(method: str, params: dict) -> dict:
         return {}
     raise _RpcError(-32601, f"method not found: {method}")
 
+
+# Public landing + Muse (B-bot) app icon (Rizky 2026-12-27: use Muse
+# icon on app). No message data here; MCP routes stay authenticated.
+STATIC_DIR = Path(__file__).parent / "static"
+PUBLIC_PATHS = {"/", "/favicon.ico", "/icon-180.png", "/icon-192.png",
+                "/icon-512.png", "/manifest.webmanifest", "/healthz"}
+_LANDING = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mailbox — Muse</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0b1220"></head>
+<body style="font-family:system-ui,sans-serif;background:#0b1220;color:#e5eefc;
+display:grid;place-items:center;min-height:100vh;margin:0;text-align:center">
+<main><img src="/icon-192.png" alt="Muse B-bot" width="128" height="128"
+style="border-radius:28px"><h1>Mailbox</h1>
+<p>Muse agent mailbox &middot; mailbox.rizeva.my.id</p>
+<p><a href="/healthz" style="color:#7dd3fc">health</a></p></main>
+</body></html>"""
+
+@mcp.custom_route("/", methods=["GET"])
+async def landing(request: Request):
+    return HTMLResponse(_LANDING)
+
+@mcp.custom_route("/favicon.ico", methods=["GET"])
+async def favicon(request: Request):
+    return FileResponse(STATIC_DIR / "favicon.ico",
+                        media_type="image/x-icon")
+
+@mcp.custom_route("/icon-{size}.png", methods=["GET"])
+async def app_icon(request: Request):
+    size = request.path_params["size"]
+    if size not in ("180", "192", "512"):
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(STATIC_DIR / f"icon-{size}.png",
+                        media_type="image/png")
+
+@mcp.custom_route("/manifest.webmanifest", methods=["GET"])
+async def manifest(request: Request):
+    return JSONResponse({
+        "name": "Mailbox — Muse", "short_name": "Mailbox",
+        "start_url": "/", "display": "standalone",
+        "background_color": "#0b1220", "theme_color": "#0b1220",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192",
+             "type": "image/png"},
+            {"src": "/icon-512.png", "sizes": "512x512",
+             "type": "image/png"}]},
+        media_type="application/manifest+json")
+
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request):
     now = time.monotonic()
@@ -2329,7 +2381,7 @@ class _EventsMiddleware:
             auth_mode = "admin_path"
         _principal_token = _current_principal.set(principal)
         try:
-            if (path != "/healthz" and TOKEN and not principal
+            if (path not in PUBLIC_PATHS and TOKEN and not principal
                     and not path.startswith(
                         ("/files/upload/", "/files/download/"))):
                 auth = headers.get("authorization", "")
