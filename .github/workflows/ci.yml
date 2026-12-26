@@ -18,6 +18,7 @@ jobs:
       - name: Server tests (temp fixtures only)
         run: |
           python server/test_sse.py
+          python server/test_auth_usage.py
           python server/test_r13_compat.py
           python server/test_store_sqlite.py
           python server/test_files.py

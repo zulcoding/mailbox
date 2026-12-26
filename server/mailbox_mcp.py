@@ -222,6 +222,39 @@ _db_lock = threading.RLock()
 _db_conn = None
 _write_ms = []          # last 100 write durations for alerting
 _health_cache = {"at": 0.0, "count": 0}
+# Auth-mode usage inventory (compat migration): which transport each
+# principal still uses, so compat0/admin0 is decided from data, not
+# guesses. Counts + first/last seen per (mode, principal name); never
+# secrets. First use of a pair is logged once for operator grep.
+_auth_usage = {}
+_auth_usage_lock = threading.Lock()
+
+def _note_auth_usage(mode: str, name: str) -> None:
+    now = int(time.time())
+    with _auth_usage_lock:
+        entry = _auth_usage.get((mode, name))
+        if entry is None:
+            _auth_usage[(mode, name)] = {"count": 1, "first_seen": now,
+                                          "last_seen": now}
+            first = True
+        else:
+            entry["count"] += 1
+            entry["last_seen"] = now
+            first = False
+    if first:
+        print(f"mailbox-auth: first use mode={mode} principal={name}",
+              flush=True)
+
+def _auth_usage_snapshot() -> list:
+    with _auth_usage_lock:
+        return [{"mode": mode, "principal": name, **entry}
+                for (mode, name), entry in sorted(_auth_usage.items())]
+
+def _auth_mode_totals() -> dict:
+    totals = {}
+    for row in _auth_usage_snapshot():
+        totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
+    return totals
 
 def _db():
     global _db_conn
@@ -772,8 +805,10 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
             if hmac.compare_digest(bearer, cand["secret"]):
                 if recipient != cand["name"]:
                     return 403, None
+                _note_auth_usage("sse_bearer_principal", cand["name"])
                 return 200, cand
         if ADMIN_ENABLED and TOKEN and hmac.compare_digest(bearer, TOKEN):
+            _note_auth_usage("sse_bearer_admin", "admin")
             return 200, None
         return 401, None
     principal = None
@@ -796,6 +831,10 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
         if (presented and not hmac.compare_digest(presented, TOKEN)) \
                 or (required and not presented):
             return 401, None
+    if principal is not None:
+        _note_auth_usage("sse_secret_path_principal", principal["name"])
+    else:
+        _note_auth_usage("sse_admin_path", "admin")
     return 200, principal
 
 async def _handle_sse(scope, receive, send, headers: dict) -> None:
@@ -940,6 +979,9 @@ async def healthz(request: Request):
     return JSONResponse({"ok": True, "service": "muse-gemini-mailbox",
                          "messages": _health_cache["count"],
                          "store": "sqlite-wal",
+                         # Aggregate auth-mode totals only (no principal
+                         # names/timing): compat0 readiness at a glance.
+                         "auth_modes": _auth_mode_totals(),
                          "write_avg_ms": round(avg, 1)})
 
 @mcp.custom_route("/setup/{token}", methods=["GET"])
@@ -2210,8 +2252,11 @@ class _EventsMiddleware:
         if _seg[-2:] == ["events", "stream"] and len(_seg) in (2, 3):
             return await _handle_sse(scope, receive, send, headers)
         principal = None
+        auth_mode = None
         if SECRET_PATH_COMPAT:
             principal = PRINCIPAL_PATHS.get(path)
+            if principal is not None:
+                auth_mode = "secret_path_principal"
         if principal is None and path in ("/mcp", MCP_PATH):
             auth = headers.get("authorization", "")
             presented = auth[7:] if auth.lower().startswith("bearer ") \
@@ -2220,6 +2265,7 @@ class _EventsMiddleware:
                 for cand in PRINCIPAL_PATHS.values():
                     if hmac.compare_digest(presented, cand["secret"]):
                         principal = cand
+                        auth_mode = "bearer_principal"
                         break
                 if principal is None and not (
                         ADMIN_ENABLED and TOKEN
@@ -2227,6 +2273,8 @@ class _EventsMiddleware:
                     return await JSONResponse(
                         {"error": "unauthorized"}, status_code=401)(
                             scope, receive, send)
+                if principal is None:
+                    auth_mode = "bearer_admin"
         if principal:
             scope = dict(scope, path=MCP_PATH,
                          raw_path=MCP_PATH.encode())
@@ -2240,6 +2288,8 @@ class _EventsMiddleware:
             return await JSONResponse(
                 {"error": "unauthorized"}, status_code=401)(
                     scope, receive, send)
+        if auth_mode is None and path == MCP_PATH and ADMIN_ENABLED:
+            auth_mode = "admin_path"
         _principal_token = _current_principal.set(principal)
         try:
             if (path != "/healthz" and TOKEN and not principal
@@ -2254,6 +2304,10 @@ class _EventsMiddleware:
                     return await JSONResponse(
                         {"error": "unauthorized"}, status_code=401)(
                             scope, receive, send)
+            if auth_mode is not None:
+                _note_auth_usage(
+                    auth_mode,
+                    principal["name"] if principal else "admin")
             if method != "POST" or path != MCP_PATH:
                 return await self.app(scope, receive, send)
             body = b""
