@@ -181,6 +181,61 @@ async def main():
         "method": "tools/call",
         "params": {"name": "auth_usage_inventory", "arguments": {}}})
     print("snapshot secret-free, healthz aggregate-only, tool admin ok")
+
+    # window provenance: totals are meaningless without their window
+    assert inv["window"]["started_at"] <= inv["window"]["now"], inv
+    assert inv["window"]["window_seconds"] >= 0, inv
+    assert isinstance(body["auth_window_seconds"], int), body
+    assert body["auth_window_seconds"] >= 0, body
+    print("window provenance ok")
+
+    # rejected_disabled: known credential on a retired transport is
+    # counted (straggler visibility after compat0/admin0), response
+    # unchanged, unknown credentials never counted, primary totals
+    # not inflated.
+    mod.SECRET_PATH_COMPAT = False
+    mod.ADMIN_ENABLED = False
+    mod.TOKEN = "token-0123456789abcdef0123"
+    try:
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://t") as client:
+            r_known = await client.post(f"/{DOT}/mcp", json=ping)
+            r_unknown = await client.post(
+                "/unknown-secret-0123456789/mcp", json=ping)
+            assert r_known.status_code == r_unknown.status_code, (
+                r_known.status_code, r_unknown.status_code)
+            r = await client.post(f"/{ADMIN}/mcp", json=ping)
+            assert r.status_code == 403, r.status_code
+            r = await client.post("/mcp", json=ping, headers={
+                "Authorization": f"Bearer {mod.TOKEN}"})
+            assert r.status_code == 401, r.status_code
+        assert mod._sse_authenticate(DOT, "dot", {})[0] == 404
+        assert mod._sse_authenticate(ADMIN, "muse", {})[0] == 403
+        assert mod._sse_authenticate(
+            None, "muse",
+            {"authorization": f"Bearer {mod.TOKEN}"})[0] == 401
+        assert mod._sse_authenticate(
+            "unknown-secret-0123456789", "muse", {})[0] == 404
+    finally:
+        mod.SECRET_PATH_COMPAT = True
+        mod.ADMIN_ENABLED = True
+        mod.TOKEN = ""
+    rows = _rows()
+    assert rows[("secret_path_principal", "dot",
+                 "rejected_disabled")] == 1, rows
+    assert rows[("admin_path", "admin", "rejected_disabled")] == 1, rows
+    assert rows[("bearer_admin", "admin", "rejected_disabled")] == 1, rows
+    assert rows[("sse_secret_path_principal", "dot",
+                 "rejected_disabled")] == 1, rows
+    assert rows[("sse_admin_path", "admin", "rejected_disabled")] == 1, rows
+    assert rows[("sse_bearer_admin", "admin",
+                 "rejected_disabled")] == 1, rows
+    assert not any("unknown" in name for _, name, _ in rows), rows
+    # rejected attempts never inflate primary mode totals
+    assert mod._auth_mode_totals()["secret_path_principal"] == 1, rows
+    assert mod._auth_outcome_totals()[
+        "secret_path_principal:rejected_disabled"] == 1, rows
+    print("rejected_disabled stragglers counted, unknown ignored ok")
     print("auth usage tests PASS")
 
 

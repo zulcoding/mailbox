@@ -55,8 +55,15 @@ secrets). `/healthz` exposes aggregate totals only (`auth_modes`,
 `auth_outcomes`; no principal names/timing); the per-principal rows
 (count + first/last seen) are available to the admin transport only
 via the `auth_usage_inventory` MCP tool — scoped principals are
-denied it. Retire compat/admin only after a full traffic window shows
-no principal still using them; counters reset on restart.
+denied it. A known credential presented on a retired transport
+(compat/admin switched off) counts as outcome `rejected_disabled`
+with the response unchanged, so stragglers stay visible after
+compat0/admin0; unknown credentials are never counted. Retire
+compat/admin only after a full traffic window shows no principal
+still using them; counters reset on restart, so the inventory tool
+reports `window` (started_at/now/window_seconds) and `/healthz`
+reports `auth_window_seconds` — check the window before trusting
+the totals.
 
 ## File attachments
 
