@@ -960,5 +960,86 @@ class PrincipalSecretTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sub.auth_failed, 401)
 
 
+
+class McpPrincipalModeTests(unittest.IsolatedAsyncioTestCase):
+    """Opt-in Bearer-principal MCP session (compat0/admin0 client half)."""
+
+    def test_endpoint_principal_no_secret_in_url(self):
+        url, headers = mc.mcp_endpoint(
+            secret_provider=lambda: "ADMINPATH",
+            principal_provider=lambda: "PRINCIPALSECRET",
+            principal=True)
+        self.assertEqual(url, "https://mailbox.halotec.my.id/mcp")
+        self.assertEqual(headers,
+                         {"Authorization": "Bearer PRINCIPALSECRET"})
+        self.assertNotIn("PRINCIPALSECRET", url)
+        self.assertNotIn("ADMINPATH", url + str(headers))
+
+    def test_endpoint_legacy_default_unchanged(self):
+        url, headers = mc.mcp_endpoint(
+            secret_provider=lambda: "ADMINPATH",
+            principal_provider=lambda: "PRINCIPALSECRET",
+            principal=False)
+        self.assertEqual(
+            url, "https://mailbox.halotec.my.id/ADMINPATH/mcp")
+        self.assertIsNone(headers)
+
+    def test_endpoint_principal_failure_no_admin_fallback(self):
+        def boom():
+            raise RuntimeError("principal secret unavailable")
+        admin_calls = []
+        with self.assertRaises(RuntimeError):
+            mc.mcp_endpoint(
+                secret_provider=lambda: admin_calls.append(1),
+                principal_provider=boom, principal=True)
+        self.assertEqual(admin_calls, [])
+
+    def test_env_flag_parsing(self):
+        for value, want in (("1", True), ("true", True), ("yes", True),
+                            ("0", False), ("", False), ("no", False)):
+            with mock.patch.dict(os.environ,
+                                 {"MAILBOX_MCP_PRINCIPAL": value}):
+                self.assertEqual(mc.mcp_principal_mode(), want, value)
+
+    def test_sanitize_strips_bearer(self):
+        out = mc._sanitize("Authorization: Bearer abc123secret failed")
+        self.assertNotIn("abc123secret", out)
+
+    async def test_daemon_principal_session_bearer_no_admin_fetch(self):
+        seen = {}
+
+        @contextlib.asynccontextmanager
+        async def factory(url, headers=None):
+            seen["url"] = url
+            seen["headers"] = headers
+            yield FakeSession(FakeFactory())
+
+        admin_calls = []
+        core = mc.DaemonCore(
+            secret_provider=lambda: admin_calls.append(1) or "ADMINPATH",
+            sse_secret_provider=lambda r: "PRINCIPAL-" + r,
+            session_factory=factory, mcp_principal=True)
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertEqual(seen["url"], "https://mailbox.halotec.my.id/mcp")
+        self.assertEqual(seen["headers"],
+                         {"Authorization": "Bearer PRINCIPAL-muse"})
+        self.assertEqual(admin_calls, [])
+        self.assertEqual(core.ssh_fetch_count, 0)
+        await core.close_session()
+
+    async def test_daemon_legacy_session_unchanged(self):
+        core, factory, secret_calls = make_core()
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertEqual(len(secret_calls), 1)  # admin path fetch, as before
+        await core.close_session()
+
+    def test_raw_session_merges_auth_header(self):
+        sess = mc.RawMcpSession(
+            "https://mailbox.halotec.my.id/mcp",
+            headers={"Authorization": "Bearer PRINCIPALSECRET"})
+        h = sess._headers()
+        self.assertEqual(h["Authorization"], "Bearer PRINCIPALSECRET")
+        self.assertEqual(h["Content-Type"], "application/json")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

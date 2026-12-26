@@ -16,6 +16,11 @@ at startup, keeps them only in memory, and reuses one MCP session.
 Two distinct credentials: the legacy admin MAILBOX_PATH_SECRET for the
 MCP session URL, and the recipient's own principal secret as the SSE
 Bearer (the admin path secret is NOT a valid SSE bearer -- it 401s).
+Opt-in MAILBOX_MCP_PRINCIPAL=1 moves the MCP session itself to
+Bearer-principal auth on plain /mcp (same principal secret as SSE,
+no secret in URL, no fallback to the admin path on failure) -- the
+client half of the compat0/admin0 migration; default stays legacy
+until Dot/Gemini bearer is proven and send_to covers the roster.
 SSE secret env override for machines without SSH: MAILBOX_SSE_SECRET
 or MAILBOX_PRINCIPAL_SECRET.
 CLI<->daemon is a Unix socket in a private runtime dir (no TCP).
@@ -47,6 +52,7 @@ def _sanitize(text, secret_value=None):
     if secret_value:
         s = s.replace(secret_value, "<redacted>")
     s = re.sub(r"(mailbox\.halotec\.my\.id/)[^/\s'\"]+", r"\1<redacted>", s)
+    s = re.sub(r"(?i)(bearer\s+)[^\s'\"]+", r"\1<redacted>", s)
     return s[:500]
 
 
@@ -149,6 +155,30 @@ def fetch_principal_secret(recipient=None) -> str:
                       label="principal secret")
 
 
+def mcp_principal_mode() -> bool:
+    return os.environ.get("MAILBOX_MCP_PRINCIPAL", "").strip().lower() \
+        in ("1", "true", "yes")
+
+
+def mcp_endpoint(secret_provider=fetch_secret,
+                 principal_provider=fetch_principal_secret,
+                 principal=None):
+    """(url, headers) for one MCP session.
+
+    Principal mode (opt-in): plain /mcp + Bearer principal secret --
+    the server resolves the principal from the header, so no secret
+    rides in the URL. Legacy mode: admin secret-path URL, no headers.
+    Fail-closed: a principal-secret fetch error propagates; there is
+    deliberately NO fallback to the admin path (that would silently
+    re-widen scope and hide a broken migration)."""
+    if mcp_principal_mode() if principal is None else principal:
+        return ("https://mailbox.halotec.my.id/mcp",
+                {"Authorization":
+                 f"Bearer {principal_provider()}"})
+    return (f"https://mailbox.halotec.my.id/{secret_provider()}/mcp",
+            None)
+
+
 def secret() -> str:  # legacy helper, exits like the original CLI
     try:
         return fetch_secret()
@@ -160,8 +190,8 @@ def secret() -> str:  # legacy helper, exits like the original CLI
 async def _call_once(tool, args):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
-    async with streamablehttp_client(url) as (r, w, _):
+    url, headers = mcp_endpoint()
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool(tool, args)
@@ -190,8 +220,8 @@ async def list_with_read_count(recipient):
     instead of a second full SSH+initialize round-trip."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
-    async with streamablehttp_client(url) as (r, w, _):
+    url, headers = mcp_endpoint()
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool("list_inbox",
@@ -280,10 +310,10 @@ class ToolError(RuntimeError):
 
 # ---------------------------------------------------------------- daemon core
 @contextlib.asynccontextmanager
-async def _default_session_factory(url):
+async def _default_session_factory(url, headers=None):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    async with streamablehttp_client(url) as (r, w, _):
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             yield s
 
@@ -359,8 +389,9 @@ class RawMcpSession:
     keep-alive JSON-RPC POSTs. Same initialize/call_tool surface the
     daemon core uses; returns content[0].text like the SDK."""
 
-    def __init__(self, url):
+    def __init__(self, url, headers=None):
         self._url = url
+        self._extra_headers = dict(headers or {})
         self._client = None
         self._session_id = None
         self._protocol = "2025-03-26"
@@ -393,6 +424,7 @@ class RawMcpSession:
         h = {"Accept": "application/json, text/event-stream",
              "Content-Type": "application/json",
              "MCP-Protocol-Version": self._protocol}
+        h.update(self._extra_headers)
         if self._session_id:
             h["Mcp-Session-Id"] = self._session_id
         return h
@@ -485,8 +517,8 @@ class RawMcpSession:
 
 
 @contextlib.asynccontextmanager
-async def _raw_session_factory(url):
-    async with RawMcpSession(url) as s:
+async def _raw_session_factory(url, headers=None):
+    async with RawMcpSession(url, headers=headers) as s:
         yield s
 
 
@@ -782,8 +814,13 @@ class DaemonCore:
 
     def __init__(self, secret_provider=fetch_secret, session_factory=None,
                  log_fn=None, call_timeout=None, list_timeout=None,
-                 sse_secret_provider=None):
+                 sse_secret_provider=None, mcp_principal=None):
         self._secret_provider = secret_provider
+        # Opt-in Bearer-principal MCP session (MAILBOX_MCP_PRINCIPAL=1);
+        # default legacy admin secret-path, unchanged behaviour.
+        self._mcp_principal = (mcp_principal_mode()
+                               if mcp_principal is None
+                               else bool(mcp_principal))
         # SSE bearer = recipient principal secret, a DIFFERENT
         # credential from the MCP admin path secret above.
         self._sse_secret_provider = (sse_secret_provider
@@ -798,6 +835,7 @@ class DaemonCore:
         self._call_timeout = MCP_TIMEOUT if call_timeout is None else call_timeout
         self._list_timeout = LIST_TIMEOUT if list_timeout is None else list_timeout
         self._secret = None
+        self._session_secret = None
         self._sse_secrets = {}  # recipient -> principal secret, memory only
         self._sse_secret_lock = asyncio.Lock()
         self.sse_secret_fetch_count = 0
@@ -837,12 +875,22 @@ class DaemonCore:
     async def ensure_session(self):
         if self._session is not None:
             return self._session
-        sec = await self.ensure_secret()
-        url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+        if self._mcp_principal:
+            # Same cached principal secret as SSE; no admin fetch, no
+            # secret in URL, no fallback if this fails.
+            sec = await self.ensure_sse_secret()
+            url = "https://mailbox.halotec.my.id/mcp"
+            factory_ctx = self._session_factory(
+                url, headers={"Authorization": f"Bearer {sec}"})
+        else:
+            sec = await self.ensure_secret()
+            url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+            factory_ctx = self._session_factory(url)
+        self._session_secret = sec  # for error sanitizing only
         stack = contextlib.AsyncExitStack()
         try:
             session = await asyncio.wait_for(
-                stack.enter_async_context(self._session_factory(url)),
+                stack.enter_async_context(factory_ctx),
                 self._call_timeout)
             await asyncio.wait_for(session.initialize(), self._call_timeout)
         except Exception:
@@ -870,7 +918,7 @@ class DaemonCore:
             session = await self.ensure_session()
         except Exception as exc:
             raise DaemonCallError(
-                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False)
         try:
             res = await asyncio.wait_for(
@@ -880,7 +928,7 @@ class DaemonCore:
             # Tool executed and reported failure: known outcome,
             # never auto-retry a write.
             raise DaemonCallError(
-                f"tool error: {_sanitize(exc, self._secret)}",
+                f"tool error: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False, tool_error=True)
         except McpHttp404Error as exc:
             # 404 after an attempted call proves nothing about
@@ -891,7 +939,7 @@ class DaemonCore:
                                   session_terminated=is_read)
         except Exception as exc:
             raise DaemonCallError(
-                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=tool not in READ_TOOLS)
         self.calls += 1
         self._last_ok = time.time()
