@@ -36,6 +36,19 @@ recovered by polling.
   deploy, spend, secrets, destructive, production) always need the
   owner's explicit approval outside the mailbox.
 
+## Compat migration inventory
+
+Legacy transports stay opt-in only: `MAILBOX_SECRET_PATH_COMPAT=1`
+(principal secret-in-path) and `MAILBOX_ADMIN_ENABLED=1` (admin secret
+path); Bearer principal on plain `/mcp` is the target transport. The
+server counts successful auth per mode (`bearer_principal`,
+`secret_path_principal`, `admin_path`, `bearer_admin`, plus `sse_*`
+variants) in memory, logs first use of each (mode, principal) pair as
+`mailbox-auth: first use mode=... principal=...` (never secrets), and
+exposes aggregate mode totals only as `auth_modes` in `/healthz`.
+Retire compat/admin only after the logs show no principal still using
+them; counters reset on restart, so judge from a full traffic window.
+
 ## File attachments
 
 Files move as raw bytes over plain HTTP streaming endpoints — never
