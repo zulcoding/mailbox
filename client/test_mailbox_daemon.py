@@ -181,9 +181,10 @@ class S:
         if tool == "list_inbox": return _res("[]")
         return _res(json.dumps({{"status": "ok"}}))
 @contextlib.asynccontextmanager
-async def factory(url):
+async def factory(url, headers=None):
     yield S()
 core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
+                     sse_secret_provider=lambda r: "PRINCIPAL-" + r,
                      session_factory=factory)
 asyncio.run(mc.serve_daemon(core=core))
 """
@@ -1040,6 +1041,152 @@ class McpPrincipalModeTests(unittest.IsolatedAsyncioTestCase):
         h = sess._headers()
         self.assertEqual(h["Authorization"], "Bearer PRINCIPALSECRET")
         self.assertEqual(h["Content-Type"], "application/json")
+
+class DaemonIdentityTests(unittest.TestCase):
+    """Dot PR9 R1 P1: warm daemon auth mode/principal must never be
+    silently reused across identities; no wrong-mode tool call."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name) / "rt"
+        proto = os.path.dirname(os.path.abspath(__file__))
+        self.spawn = [sys.executable, "-c", HELPER.format(proto=proto)]
+
+    def tearDown(self):
+        try:
+            mc._send_request({"op": "stop"}, d=self.d, timeout=5)
+        except Exception:
+            pass
+        for _ in range(50):
+            if not (self.d / "daemon.sock").exists():
+                break
+            import time as _t
+            _t.sleep(0.1)
+        self.tmp.cleanup()
+
+    def _ping(self):
+        return mc.daemon_request(
+            {"op": "call", "tool": "ping", "args": {}},
+            d=self.d, spawn_cmd=self.spawn)
+
+    def test_warm_legacy_refused_for_principal_cli(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
+            os.environ.pop("MAILBOX_RECIPIENT", None)
+            os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
+            st = mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+            self.assertEqual(st["auth_mode"], "legacy")
+            self.assertIsNone(st["principal"])
+            self.assertEqual(self._ping()["result"], "pong fake")
+            calls_before = mc._daemon_status(self.d)["calls"]
+            os.environ["MAILBOX_MCP_PRINCIPAL"] = "1"
+            with self.assertRaises(mc.DaemonIdentityMismatch) as cm:
+                self._ping()
+            self.assertIn("daemon-restart", str(cm.exception))
+            # No wrong-mode (admin-scoped) tool call was dispatched.
+            self.assertEqual(mc._daemon_status(self.d)["calls"],
+                             calls_before)
+
+    def test_warm_principal_refused_for_legacy_and_other_principal(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ["MAILBOX_MCP_PRINCIPAL"] = "1"
+            os.environ["MAILBOX_RECIPIENT"] = " Muse "
+            os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
+            st = mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+            self.assertEqual(st["auth_mode"], "principal")
+            self.assertEqual(st["principal"], "muse")  # normalized
+            self.assertEqual(self._ping()["result"], "pong fake")
+            calls_before = mc._daemon_status(self.d)["calls"]
+            os.environ["MAILBOX_RECIPIENT"] = "dot"  # other principal
+            with self.assertRaises(mc.DaemonIdentityMismatch):
+                self._ping()
+            os.environ.pop("MAILBOX_MCP_PRINCIPAL")  # reverse: legacy
+            os.environ["MAILBOX_RECIPIENT"] = "muse"
+            with self.assertRaises(mc.DaemonIdentityMismatch):
+                self._ping()
+            self.assertEqual(mc._daemon_status(self.d)["calls"],
+                             calls_before)
+
+    def test_dispatch_rejects_missing_or_wrong_identity(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
+            mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+            for req in ({"op": "call", "tool": "ping", "args": {}},
+                        {"op": "call", "tool": "ping", "args": {},
+                         "identity": {"auth_mode": "principal",
+                                      "principal": "muse"}},
+                        {"op": "list_read_count", "recipient": "muse",
+                         "identity": {"auth_mode": "principal",
+                                      "principal": "muse"}}):
+                resp = mc._send_request(req, d=self.d, timeout=5)
+                self.assertFalse(resp["ok"], req)
+                self.assertFalse(resp["unknown_outcome"])
+                self.assertEqual(resp["auth_mode"], "legacy")
+            self.assertEqual(mc._daemon_status(self.d)["calls"], 0)
+
+    def test_old_daemon_without_identity_never_reused(self):
+        # Fake old daemon: status has no auth_mode/principal. Client
+        # must refuse before sending any call op.
+        self.d.mkdir(parents=True)
+        ops = []
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.d / "daemon.sock"))
+        srv.listen(5)
+        srv.settimeout(10)
+
+        def serve():
+            try:
+                while True:
+                    conn, _ = srv.accept()
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                    if not data:
+                        conn.close()
+                        continue
+                    req = json.loads(data)
+                    ops.append(req.get("op"))
+                    conn.sendall(b'{"ok": true, "pid": 4242, '
+                                 b'"warmup_done": true}\n')
+                    conn.close()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
+                with self.assertRaises(mc.DaemonIdentityMismatch):
+                    mc.ensure_daemon(d=self.d, spawn_cmd=self.spawn)
+            self.assertEqual(ops, ["status"])  # no call dispatched
+        finally:
+            srv.close()
+
+    def test_identity_shape_no_secret(self):
+        with mock.patch.dict(os.environ,
+                             {"MAILBOX_MCP_PRINCIPAL": "1",
+                              "MAILBOX_RECIPIENT": " Muse "}):
+            os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
+            self.assertEqual(mc.daemon_identity(),
+                             {"auth_mode": "principal",
+                              "principal": "muse"})
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
+            self.assertEqual(mc.daemon_identity(),
+                             {"auth_mode": "legacy", "principal": None})
+        core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
+                             session_factory=FakeFactory(),
+                             mcp_principal=True,
+                             principal_identity=" Muse ")
+        st = core.status()
+        self.assertEqual(st["auth_mode"], "principal")
+        self.assertEqual(st["principal"], "muse")
+        self.assertNotIn("FAKESECRET", json.dumps(st))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
