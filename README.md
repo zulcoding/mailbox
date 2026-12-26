@@ -58,7 +58,10 @@ via the `auth_usage_inventory` MCP tool — scoped principals are
 denied it. A known credential presented on a retired transport
 (compat/admin switched off) counts as outcome `rejected_disabled`
 with the response unchanged, so stragglers stay visible after
-compat0/admin0; unknown credentials are never counted. Retire
+compat0/admin0; unknown credentials are never counted.
+`rejected_disabled` is admin-only (inventory tool rows/outcomes): it
+is excluded from `/healthz`, where a moving counter would oracle
+known vs unknown credentials despite the uniform response. Retire
 compat/admin only after a full traffic window shows no principal
 still using them; counters reset on restart, so the inventory tool
 reports `window` (started_at/now/window_seconds) and `/healthz`

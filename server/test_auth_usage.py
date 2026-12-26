@@ -193,6 +193,7 @@ async def main():
     # counted (straggler visibility after compat0/admin0), response
     # unchanged, unknown credentials never counted, primary totals
     # not inflated.
+    health_before = json.loads((await mod.healthz(None)).body)
     mod.SECRET_PATH_COMPAT = False
     mod.ADMIN_ENABLED = False
     mod.TOKEN = "token-0123456789abcdef0123"
@@ -233,9 +234,28 @@ async def main():
     assert not any("unknown" in name for _, name, _ in rows), rows
     # rejected attempts never inflate primary mode totals
     assert mod._auth_mode_totals()["secret_path_principal"] == 1, rows
-    assert mod._auth_outcome_totals()[
-        "secret_path_principal:rejected_disabled"] == 1, rows
+    # admin-only surface carries all six rejected_disabled paths...
+    inv = json.loads(mod.auth_usage_inventory())
+    for mode in ("secret_path_principal", "admin_path", "bearer_admin",
+                 "sse_secret_path_principal", "sse_admin_path",
+                 "sse_bearer_admin"):
+        assert inv["auth_outcomes"][f"{mode}:rejected_disabled"] == 1, inv
+    assert mod._auth_outcome_totals(
+        include_rejected_disabled=True)[
+            "secret_path_principal:rejected_disabled"] == 1, rows
+    # ...but unauthenticated /healthz must not: a rejected counter there
+    # oracles known vs unknown credentials on retired transports. After
+    # all six known-credential probes (+ unknowns), healthz auth totals
+    # are byte-identical to before and carry no rejected key at all.
+    health_after = json.loads((await mod.healthz(None)).body)
+    assert not any(k.endswith(":rejected_disabled")
+                   for k in health_after["auth_outcomes"]), health_after
+    assert health_after["auth_outcomes"] == \
+        health_before["auth_outcomes"], (health_before, health_after)
+    assert health_after["auth_modes"] == health_before["auth_modes"], (
+        health_before, health_after)
     print("rejected_disabled stragglers counted, unknown ignored ok")
+    print("healthz rejected_disabled oracle closed, admin-only ok")
     print("auth usage tests PASS")
 
 

@@ -281,9 +281,17 @@ def _auth_mode_totals() -> dict:
             totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
     return totals
 
-def _auth_outcome_totals() -> dict:
+def _auth_outcome_totals(
+        include_rejected_disabled: bool = False) -> dict:
+    # rejected_disabled is admin-only: on the unauthenticated /healthz
+    # surface it would be a known-vs-unknown credential oracle (probe a
+    # retired transport, watch the counter move), defeating the uniform
+    # response. Only the admin inventory tool may include it.
     totals = {}
     for row in _auth_usage_snapshot():
+        if row["outcome"] == "rejected_disabled" \
+                and not include_rejected_disabled:
+            continue
         key = f"{row['mode']}:{row['outcome']}"
         totals[key] = totals.get(key, 0) + row["count"]
     return totals
@@ -1026,6 +1034,8 @@ async def healthz(request: Request):
                          "store": "sqlite-wal",
                          # Aggregate auth-mode totals only (no principal
                          # names/timing): compat0 readiness at a glance.
+                         # rejected_disabled excluded (admin-only): here
+                         # it would oracle known vs unknown credentials.
                          "auth_modes": _auth_mode_totals(),
                          "auth_outcomes": _auth_outcome_totals(),
                          # Window length only (no start timestamp on the
@@ -1261,7 +1271,8 @@ def auth_usage_inventory() -> str:
     return json.dumps({"window": _auth_window(),
                        "rows": _auth_usage_snapshot(),
                        "auth_modes": _auth_mode_totals(),
-                       "auth_outcomes": _auth_outcome_totals()})
+                       "auth_outcomes": _auth_outcome_totals(
+                           include_rejected_disabled=True)})
 
 @mcp.tool()
 def ping() -> str:
