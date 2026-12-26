@@ -16,6 +16,19 @@ at startup, keeps them only in memory, and reuses one MCP session.
 Two distinct credentials: the legacy admin MAILBOX_PATH_SECRET for the
 MCP session URL, and the recipient's own principal secret as the SSE
 Bearer (the admin path secret is NOT a valid SSE bearer -- it 401s).
+Opt-in MAILBOX_MCP_PRINCIPAL=1 moves the MCP session itself to
+Bearer-principal auth on plain /mcp (same principal secret as SSE,
+no secret in URL, no fallback to the admin path on failure) -- the
+client half of the compat0/admin0 migration; default stays legacy
+until Dot/Gemini bearer is proven and send_to covers the roster.
+The auth mode + principal identity are bound at daemon start and
+enforced on every dispatch: a warm daemon started in another mode
+(or for another principal, or an old daemon with no identity in its
+status) is refused fail-closed -- never silently reused, never an
+admin fallback. Switching mode/principal requires daemon-restart
+with the new env; daemon-status reports the effective auth_mode and
+principal (never any secret). Rollback is the same restart with
+MAILBOX_MCP_PRINCIPAL unset.
 SSE secret env override for machines without SSH: MAILBOX_SSE_SECRET
 or MAILBOX_PRINCIPAL_SECRET.
 CLI<->daemon is a Unix socket in a private runtime dir (no TCP).
@@ -47,6 +60,7 @@ def _sanitize(text, secret_value=None):
     if secret_value:
         s = s.replace(secret_value, "<redacted>")
     s = re.sub(r"(mailbox\.halotec\.my\.id/)[^/\s'\"]+", r"\1<redacted>", s)
+    s = re.sub(r"(?i)(bearer\s+)[^\s'\"]+", r"\1<redacted>", s)
     return s[:500]
 
 
@@ -149,6 +163,41 @@ def fetch_principal_secret(recipient=None) -> str:
                       label="principal secret")
 
 
+def mcp_principal_mode() -> bool:
+    return os.environ.get("MAILBOX_MCP_PRINCIPAL", "").strip().lower() \
+        in ("1", "true", "yes")
+
+
+def daemon_identity(principal=None, recipient=None):
+    """Auth identity a daemon must have to serve this CLI process.
+
+    Mode + normalized principal name only -- never any credential.
+    Legacy admin mode has no principal identity (None)."""
+    mode = mcp_principal_mode() if principal is None else bool(principal)
+    ident = (recipient or sse_recipient()).strip().lower() if mode else None
+    return {"auth_mode": "principal" if mode else "legacy",
+            "principal": ident}
+
+
+def mcp_endpoint(secret_provider=fetch_secret,
+                 principal_provider=fetch_principal_secret,
+                 principal=None):
+    """(url, headers) for one MCP session.
+
+    Principal mode (opt-in): plain /mcp + Bearer principal secret --
+    the server resolves the principal from the header, so no secret
+    rides in the URL. Legacy mode: admin secret-path URL, no headers.
+    Fail-closed: a principal-secret fetch error propagates; there is
+    deliberately NO fallback to the admin path (that would silently
+    re-widen scope and hide a broken migration)."""
+    if mcp_principal_mode() if principal is None else principal:
+        return ("https://mailbox.halotec.my.id/mcp",
+                {"Authorization":
+                 f"Bearer {principal_provider()}"})
+    return (f"https://mailbox.halotec.my.id/{secret_provider()}/mcp",
+            None)
+
+
 def secret() -> str:  # legacy helper, exits like the original CLI
     try:
         return fetch_secret()
@@ -160,8 +209,8 @@ def secret() -> str:  # legacy helper, exits like the original CLI
 async def _call_once(tool, args):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
-    async with streamablehttp_client(url) as (r, w, _):
+    url, headers = mcp_endpoint()
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool(tool, args)
@@ -190,8 +239,8 @@ async def list_with_read_count(recipient):
     instead of a second full SSH+initialize round-trip."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url = f"https://mailbox.halotec.my.id/{fetch_secret()}/mcp"
-    async with streamablehttp_client(url) as (r, w, _):
+    url, headers = mcp_endpoint()
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool("list_inbox",
@@ -258,6 +307,29 @@ class DaemonUnavailable(Exception):
     """Daemon not reachable / request never sent: safe to fall back."""
 
 
+class DaemonIdentityMismatch(RuntimeError):
+    """Warm daemon's auth mode/principal != this CLI's requested
+    identity (or an old daemon reporting no identity). Fail-closed:
+    deliberately NOT DaemonUnavailable, so no direct/admin fallback
+    hides it; operator must daemon-restart with matching env."""
+
+
+def _check_daemon_identity(status, expected=None):
+    expected = expected or daemon_identity()
+    actual = {"auth_mode": status.get("auth_mode"),
+              "principal": status.get("principal")}
+    if actual != expected:
+        raise DaemonIdentityMismatch(
+            f"daemon auth identity mismatch: running daemon "
+            f"auth_mode={actual['auth_mode']!r} "
+            f"principal={actual['principal']!r}, requested "
+            f"auth_mode={expected['auth_mode']!r} "
+            f"principal={expected['principal']!r}; refusing to "
+            f"dispatch (no fallback) -- run daemon-restart with "
+            f"matching MAILBOX_MCP_PRINCIPAL/MAILBOX_RECIPIENT")
+    return status
+
+
 class DaemonUnknownOutcome(Exception):
     """Request was sent but no reply: post/ack may have committed."""
 
@@ -280,10 +352,10 @@ class ToolError(RuntimeError):
 
 # ---------------------------------------------------------------- daemon core
 @contextlib.asynccontextmanager
-async def _default_session_factory(url):
+async def _default_session_factory(url, headers=None):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    async with streamablehttp_client(url) as (r, w, _):
+    async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
             yield s
 
@@ -359,8 +431,9 @@ class RawMcpSession:
     keep-alive JSON-RPC POSTs. Same initialize/call_tool surface the
     daemon core uses; returns content[0].text like the SDK."""
 
-    def __init__(self, url):
+    def __init__(self, url, headers=None):
         self._url = url
+        self._extra_headers = dict(headers or {})
         self._client = None
         self._session_id = None
         self._protocol = "2025-03-26"
@@ -393,6 +466,7 @@ class RawMcpSession:
         h = {"Accept": "application/json, text/event-stream",
              "Content-Type": "application/json",
              "MCP-Protocol-Version": self._protocol}
+        h.update(self._extra_headers)
         if self._session_id:
             h["Mcp-Session-Id"] = self._session_id
         return h
@@ -485,8 +559,8 @@ class RawMcpSession:
 
 
 @contextlib.asynccontextmanager
-async def _raw_session_factory(url):
-    async with RawMcpSession(url) as s:
+async def _raw_session_factory(url, headers=None):
+    async with RawMcpSession(url, headers=headers) as s:
         yield s
 
 
@@ -782,8 +856,19 @@ class DaemonCore:
 
     def __init__(self, secret_provider=fetch_secret, session_factory=None,
                  log_fn=None, call_timeout=None, list_timeout=None,
-                 sse_secret_provider=None):
+                 sse_secret_provider=None, mcp_principal=None,
+                 principal_identity=None):
         self._secret_provider = secret_provider
+        # Opt-in Bearer-principal MCP session (MAILBOX_MCP_PRINCIPAL=1);
+        # default legacy admin secret-path, unchanged behaviour.
+        self._mcp_principal = (mcp_principal_mode()
+                               if mcp_principal is None
+                               else bool(mcp_principal))
+        # Auth identity bound at start; dispatch refuses any request
+        # whose identity differs (warm-daemon mode/principal reuse
+        # must never widen or shift scope). Name only, no credential.
+        self._identity = daemon_identity(self._mcp_principal,
+                                         principal_identity)
         # SSE bearer = recipient principal secret, a DIFFERENT
         # credential from the MCP admin path secret above.
         self._sse_secret_provider = (sse_secret_provider
@@ -798,6 +883,7 @@ class DaemonCore:
         self._call_timeout = MCP_TIMEOUT if call_timeout is None else call_timeout
         self._list_timeout = LIST_TIMEOUT if list_timeout is None else list_timeout
         self._secret = None
+        self._session_secret = None
         self._sse_secrets = {}  # recipient -> principal secret, memory only
         self._sse_secret_lock = asyncio.Lock()
         self.sse_secret_fetch_count = 0
@@ -837,12 +923,24 @@ class DaemonCore:
     async def ensure_session(self):
         if self._session is not None:
             return self._session
-        sec = await self.ensure_secret()
-        url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+        if self._mcp_principal:
+            # Same cached principal secret as SSE; no admin fetch, no
+            # secret in URL, no fallback if this fails. Principal is
+            # the identity bound at start, not re-read from env.
+            sec = await self.ensure_sse_secret(
+                self._identity["principal"])
+            url = "https://mailbox.halotec.my.id/mcp"
+            factory_ctx = self._session_factory(
+                url, headers={"Authorization": f"Bearer {sec}"})
+        else:
+            sec = await self.ensure_secret()
+            url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+            factory_ctx = self._session_factory(url)
+        self._session_secret = sec  # for error sanitizing only
         stack = contextlib.AsyncExitStack()
         try:
             session = await asyncio.wait_for(
-                stack.enter_async_context(self._session_factory(url)),
+                stack.enter_async_context(factory_ctx),
                 self._call_timeout)
             await asyncio.wait_for(session.initialize(), self._call_timeout)
         except Exception:
@@ -870,7 +968,7 @@ class DaemonCore:
             session = await self.ensure_session()
         except Exception as exc:
             raise DaemonCallError(
-                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False)
         try:
             res = await asyncio.wait_for(
@@ -880,7 +978,7 @@ class DaemonCore:
             # Tool executed and reported failure: known outcome,
             # never auto-retry a write.
             raise DaemonCallError(
-                f"tool error: {_sanitize(exc, self._secret)}",
+                f"tool error: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False, tool_error=True)
         except McpHttp404Error as exc:
             # 404 after an attempted call proves nothing about
@@ -891,7 +989,7 @@ class DaemonCore:
                                   session_terminated=is_read)
         except Exception as exc:
             raise DaemonCallError(
-                f"{type(exc).__name__}: {_sanitize(exc, self._secret)}",
+                f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=tool not in READ_TOOLS)
         self.calls += 1
         self._last_ok = time.time()
@@ -955,8 +1053,13 @@ class DaemonCore:
                         continue
                     raise
 
+    def identity(self):
+        return dict(self._identity)
+
     def status(self):
         st = {"ok": True, "pid": os.getpid(),
+              "auth_mode": self._identity["auth_mode"],
+              "principal": self._identity["principal"],
               "uptime_s": round(time.time() - self.started_at, 1),
               "ssh_fetch_count": self.ssh_fetch_count,
               "session_connected": self._session is not None,
@@ -1026,6 +1129,23 @@ async def serve_daemon(d=None, core=None):
                 await writer.drain()
                 stop_event.set()
                 return
+            elif op in ("call", "list_read_count") \
+                    and req.get("identity") != core.identity():
+                # Enforced at dispatch (not only client status check)
+                # so a daemon swapped between status and call can
+                # never execute under the wrong auth scope. Missing
+                # identity (old client) is refused too. No tool call.
+                ident = core.identity()
+                resp = {"ok": False,
+                        "error": "daemon auth identity mismatch: "
+                                 f"running auth_mode={ident['auth_mode']!r} "
+                                 f"principal={ident['principal']!r}; "
+                                 "refusing to dispatch -- run "
+                                 "daemon-restart with matching "
+                                 "MAILBOX_MCP_PRINCIPAL/MAILBOX_RECIPIENT",
+                        "unknown_outcome": False,
+                        "auth_mode": ident["auth_mode"],
+                        "principal": ident["principal"]}
             elif op == "call":
                 try:
                     result = await core.call(req["tool"], req.get("args") or {})
@@ -1059,8 +1179,13 @@ async def serve_daemon(d=None, core=None):
     if sock_path.exists():
         # Refuse to steal a live daemon's socket; clear a stale one.
         try:
-            _send_request({"op": "status"}, d=d, timeout=2)
-            _log(d, "start refused: daemon already running")
+            existing = _send_request({"op": "status"}, d=d, timeout=2)
+            ident = core.identity()
+            _log(d, "start refused: daemon already running "
+                    f"existing auth_mode={existing.get('auth_mode')!r} "
+                    f"principal={existing.get('principal')!r} "
+                    f"requested auth_mode={ident['auth_mode']!r} "
+                    f"principal={ident['principal']!r}")
             return 0
         except DaemonUnavailable:
             sock_path.unlink(missing_ok=True)
@@ -1072,7 +1197,10 @@ async def serve_daemon(d=None, core=None):
     fd = os.open(pid_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(str(os.getpid()))
-    _log(d, f"daemon start pid={os.getpid()}")
+    _ident = core.identity()
+    _log(d, f"daemon start pid={os.getpid()} "
+            f"auth_mode={_ident['auth_mode']} "
+            f"principal={_ident['principal']}")
     # SSH secret fetch once at startup + warm session (best effort: a
     # failed warm-up is retried on first call, secret stays cached).
     try:
@@ -1180,10 +1308,12 @@ def _daemon_status(d=None, timeout=3):
 
 
 def ensure_daemon(d=None, spawn_cmd=None, timeout=60):
-    """Auto-start race-safely; returns status dict."""
+    """Auto-start race-safely; returns status dict. A warm daemon
+    whose auth identity differs (incl. old daemon with none) raises
+    DaemonIdentityMismatch fail-closed -- never reused/fallen back."""
     d = _ensure_runtime(Path(d) if d else runtime_dir())
     try:
-        return _daemon_status(d)
+        return _check_daemon_identity(_daemon_status(d))
     except (DaemonUnavailable, DaemonUnknownOutcome):
         pass
     lock_fd = os.open(d / "daemon.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -1195,13 +1325,14 @@ def ensure_daemon(d=None, spawn_cmd=None, timeout=60):
                 break
             except BlockingIOError:
                 try:
-                    return _daemon_status(d)
+                    return _check_daemon_identity(_daemon_status(d))
                 except (DaemonUnavailable, DaemonUnknownOutcome):
                     if time.time() > deadline:
                         raise DaemonUnavailable("daemon start lock timeout")
                     time.sleep(0.1)
         try:
-            return _daemon_status(d)  # another CLI won the race
+            # another CLI won the race; identity must still match
+            return _check_daemon_identity(_daemon_status(d))
         except (DaemonUnavailable, DaemonUnknownOutcome):
             pass
         (d / "daemon.sock").unlink(missing_ok=True)  # stale socket
@@ -1221,7 +1352,7 @@ def ensure_daemon(d=None, spawn_cmd=None, timeout=60):
         respawned = False
         while time.time() < deadline:
             try:
-                st = _daemon_status(d)
+                st = _check_daemon_identity(_daemon_status(d))
                 if st.get("warmup_done", True):
                     return st
             except (DaemonUnavailable, DaemonUnknownOutcome):
@@ -1257,6 +1388,9 @@ def daemon_request(req, d=None, spawn_cmd=None):
     tool = req.get("tool")
     is_read = req.get("op") == "list_read_count" or tool in READ_TOOLS
     wait = max(90.0, LIST_TIMEOUT * 3)
+    # Identity rides the request itself; daemon enforces it at
+    # dispatch, closing the status-to-call swap race.
+    req = {**req, "identity": daemon_identity()}
     ensure_daemon(d=d, spawn_cmd=spawn_cmd)
     try:
         return _send_request(req, d=d, timeout=wait)
@@ -1767,6 +1901,14 @@ def _daemon_admin(cmd):
         try:
             st = _daemon_status(d)
             st["socket"] = str(d / "daemon.sock")
+            # Effective mode/principal (never secret) + whether this
+            # CLI's env identity matches; old daemons report no
+            # identity and therefore never match.
+            st["expected_identity"] = daemon_identity()
+            st["identity_match"] = (
+                {"auth_mode": st.get("auth_mode"),
+                 "principal": st.get("principal")}
+                == st["expected_identity"])
             print(json.dumps(st))
             return 0
         except (DaemonUnavailable, DaemonUnknownOutcome):
