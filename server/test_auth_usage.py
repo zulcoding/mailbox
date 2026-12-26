@@ -1,7 +1,9 @@
 """Auth-mode usage inventory tests: compat migration telemetry.
 
-Counts per (mode, principal) with no secrets; rejected auth is not
-counted; /healthz exposes aggregate mode totals only (no names).
+Counts per (mode, principal, outcome) with no secrets; rejected auth
+is not counted; authenticated != authorized_rpc != stream_connect;
+/healthz exposes aggregate totals only (no names); the per-principal
+inventory tool is admin-only (scoped principals denied).
 """
 import asyncio, importlib.util, json, os, tempfile
 from pathlib import Path
@@ -38,7 +40,7 @@ async def _dummy_app(scope, receive, send):
 
 
 def _rows():
-    return {(r["mode"], r["principal"]): r["count"]
+    return {(r["mode"], r["principal"], r["outcome"]): r["count"]
             for r in mod._auth_usage_snapshot()}
 
 
@@ -64,29 +66,98 @@ async def main():
         assert r.status_code == 401, r.status_code
         r = await client.post("/mcp", json=ping)
         assert r.status_code == 401, r.status_code
+        # forbidden RPC for a scoped principal: authenticated counts,
+        # authorized_rpc does not
+        r = await client.post("/mcp", headers={
+            "Authorization": f"Bearer {MUSE}"}, json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "auth_usage_inventory", "arguments": {}}})
+        assert r.status_code == 403, r.status_code
     rows = _rows()
-    assert rows[("bearer_principal", "muse")] == 1, rows
-    assert rows[("secret_path_principal", "dot")] == 1, rows
-    assert rows[("admin_path", "admin")] == 1, rows
-    assert sum(rows.values()) == 3, rows
-    print("mcp auth modes counted, rejected not counted ok")
+    assert rows[("bearer_principal", "muse", "authenticated")] == 2, rows
+    assert rows[("bearer_principal", "muse", "authorized_rpc")] == 1, rows
+    assert rows[("secret_path_principal", "dot", "authenticated")] == 1, rows
+    assert rows[("secret_path_principal", "dot", "authorized_rpc")] == 1, rows
+    assert rows[("admin_path", "admin", "authenticated")] == 1, rows
+    assert rows[("admin_path", "admin", "authorized_rpc")] == 1, rows
+    print("mcp auth modes counted, rejected/forbidden split ok")
 
-    # SSE auth modes (direct authenticate calls)
-    status, _ = mod._sse_authenticate(
-        None, "dot", {"authorization": f"Bearer {DOT}"})
-    assert status == 200
-    status, _ = mod._sse_authenticate(DOT, "dot", {})
-    assert status == 200
-    status, _ = mod._sse_authenticate(ADMIN, "muse", {})
-    assert status == 200
-    status, _ = mod._sse_authenticate(
-        None, "muse", {"authorization": f"Bearer {DOT}"})
-    assert status == 403
+    # bearer-admin route + MAILBOX_TOKEN_REQUIRED rejection
+    mod.TOKEN = "token-0123456789abcdef0123"
+    os.environ["MAILBOX_TOKEN_REQUIRED"] = "1"
+    try:
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://t") as client:
+            r = await client.post("/mcp", json=ping, headers={
+                "Authorization": f"Bearer {mod.TOKEN}"})
+            assert r.status_code == 200, r.status_code
+            # admin path, token required but missing -> 401, not counted
+            r = await client.post(f"/{ADMIN}/mcp", json=ping)
+            assert r.status_code == 401, r.status_code
+            # admin path, wrong token -> 401, not counted
+            r = await client.post(f"/{ADMIN}/mcp", json=ping, headers={
+                "X-API-Key": "wrong-token-0123456789abcde"})
+            assert r.status_code == 401, r.status_code
+            # admin path, correct token -> counted
+            r = await client.post(f"/{ADMIN}/mcp", json=ping, headers={
+                "X-API-Key": mod.TOKEN})
+            assert r.status_code == 200, r.status_code
+    finally:
+        os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
+        mod.TOKEN = ""
     rows = _rows()
-    assert rows[("sse_bearer_principal", "dot")] == 1, rows
-    assert rows[("sse_secret_path_principal", "dot")] == 1, rows
-    assert rows[("sse_admin_path", "admin")] == 1, rows
-    print("sse auth modes counted ok")
+    assert rows[("bearer_admin", "admin", "authenticated")] == 1, rows
+    assert rows[("bearer_admin", "admin", "authorized_rpc")] == 1, rows
+    assert rows[("admin_path", "admin", "authenticated")] == 2, rows
+    print("bearer-admin + token-required rejection ok")
+
+    # SSE authenticate alone must NOT count (no stream yet)
+    status, _, mode = mod._sse_authenticate(
+        None, "dot", {"authorization": f"Bearer {DOT}"})
+    assert (status, mode) == (200, "sse_bearer_principal")
+    status, _, mode = mod._sse_authenticate(DOT, "dot", {})
+    assert (status, mode) == (200, "sse_secret_path_principal")
+    status, _, mode = mod._sse_authenticate(ADMIN, "muse", {})
+    assert (status, mode) == (200, "sse_admin_path")
+    status, _, mode = mod._sse_authenticate(
+        None, "muse", {"authorization": f"Bearer {DOT}"})
+    assert status == 403 and mode is None
+    assert not any(m.startswith("sse_") for m, _, _ in _rows()), _rows()
+    # stream_connect counted only when a subscriber registers:
+    # wrong method / invalid recipient after auth count nothing
+    os.environ["MAILBOX_SSE_HEARTBEAT_SECONDS"] = "0.05"
+    app = mod._EventsMiddleware(_dummy_app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://t") as client:
+        r = await client.post("/events/stream?recipient=dot", headers={
+            "Authorization": f"Bearer {DOT}"})
+        assert r.status_code == 405, r.status_code
+        r = await client.get(
+            f"/{ADMIN}/events/stream?recipient=Bad%20Name!")
+        assert r.status_code == 400, r.status_code
+        assert not any(m.startswith("sse_") for m, _, _ in _rows())
+    # direct handler with a send that drops after the ready chunk:
+    # deterministic disconnect (httpx ASGI stream close can hang)
+    sent = []
+    async def _drop_send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body":
+            raise RuntimeError("client disconnect")
+    async def _no_receive():
+        return {"type": "http.disconnect"}
+    try:
+        await mod._handle_sse(
+            {"type": "http", "method": "GET", "path": "/events/stream",
+             "query_string": b"recipient=dot", "headers": []},
+            _no_receive, _drop_send,
+            {"authorization": f"Bearer {DOT}"})
+    except RuntimeError:
+        pass
+    assert sent and sent[0]["status"] == 200, sent
+    rows = _rows()
+    assert rows[("sse_bearer_principal", "dot", "stream_connect")] == 1, rows
+    print("sse stream_connect only on register ok")
 
     # snapshot carries no secret material; healthz totals aggregate only
     snap = json.dumps(mod._auth_usage_snapshot())
@@ -94,10 +165,22 @@ async def main():
         assert secret not in snap
     resp = await mod.healthz(None)
     body = json.loads(resp.body)
-    assert body["auth_modes"]["bearer_principal"] == 1, body
+    # primary totals: authenticated only, authorized_rpc not double
+    assert body["auth_modes"]["bearer_principal"] == 2, body
     assert body["auth_modes"]["secret_path_principal"] == 1, body
+    assert body["auth_modes"]["sse_bearer_principal"] == 1, body
+    assert body["auth_outcomes"][
+        "bearer_principal:authorized_rpc"] == 1, body
     assert "muse" not in json.dumps(body["auth_modes"]), body
-    print("snapshot secret-free, healthz aggregate-only ok")
+    assert "muse" not in json.dumps(body["auth_outcomes"]), body
+    # inventory tool: admin snapshot rows; scoped principal denied
+    inv = json.loads(mod.auth_usage_inventory())
+    assert any(r["mode"] == "bearer_admin" for r in inv["rows"]), inv
+    muse = mod.PRINCIPALS_BY_NAME["muse"]
+    assert not mod._principal_allows(muse, {
+        "method": "tools/call",
+        "params": {"name": "auth_usage_inventory", "arguments": {}}})
+    print("snapshot secret-free, healthz aggregate-only, tool admin ok")
     print("auth usage tests PASS")
 
 
