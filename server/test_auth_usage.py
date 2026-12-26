@@ -243,6 +243,21 @@ async def main():
     assert mod._auth_outcome_totals(
         include_rejected_disabled=True)[
             "secret_path_principal:rejected_disabled"] == 1, rows
+    # admin totals reconcile: auth_modes (incl. rejected_disabled)
+    # equals auth_outcomes minus the authorized_rpc subset, per mode.
+    for mode in ("secret_path_principal", "admin_path", "bearer_admin",
+                 "sse_secret_path_principal", "sse_admin_path",
+                 "sse_bearer_admin"):
+        outcome_sum = sum(
+            count for key, count in inv["auth_outcomes"].items()
+            if key.startswith(f"{mode}:")
+            and not key.endswith(":authorized_rpc"))
+        assert inv["auth_modes"].get(mode, 0) == outcome_sum, (
+            mode, inv["auth_modes"], inv["auth_outcomes"])
+    # default (healthz) mode totals stay rejected-free
+    assert mod._auth_mode_totals()["admin_path"] == 2, rows
+    assert mod._auth_mode_totals(
+        include_rejected_disabled=True)["admin_path"] == 3, rows
     # ...but unauthenticated /healthz must not: a rejected counter there
     # oracles known vs unknown credentials on retired transports. After
     # all six known-credential probes (+ unknowns), healthz auth totals

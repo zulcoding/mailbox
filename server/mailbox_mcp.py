@@ -271,13 +271,20 @@ def _auth_usage_snapshot() -> list:
                 for (mode, name, outcome), entry
                 in sorted(_auth_usage.items())]
 
-def _auth_mode_totals() -> dict:
+def _auth_mode_totals(
+        include_rejected_disabled: bool = False) -> dict:
     # Primary events only (one per authenticated MCP request / connected
     # stream); authorized_rpc is a subset of authenticated and must not
-    # double-count the mode total.
+    # double-count the mode total. The admin inventory opts in to
+    # rejected_disabled so its auth_modes reconcile with auth_outcomes
+    # (which carry rejected_disabled there); /healthz must not, where a
+    # moving rejected counter would oracle known vs unknown credentials.
+    outcomes = ("authenticated", "stream_connect")
+    if include_rejected_disabled:
+        outcomes += ("rejected_disabled",)
     totals = {}
     for row in _auth_usage_snapshot():
-        if row["outcome"] in ("authenticated", "stream_connect"):
+        if row["outcome"] in outcomes:
             totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
     return totals
 
@@ -1270,7 +1277,11 @@ def auth_usage_inventory() -> str:
     a retired transport."""
     return json.dumps({"window": _auth_window(),
                        "rows": _auth_usage_snapshot(),
-                       "auth_modes": _auth_mode_totals(),
+                       # Include rejected_disabled here (admin-only) so
+                       # auth_modes reconcile with auth_outcomes below;
+                       # /healthz keeps both rejected-free.
+                       "auth_modes": _auth_mode_totals(
+                           include_rejected_disabled=True),
                        "auth_outcomes": _auth_outcome_totals(
                            include_rejected_disabled=True)})
 
