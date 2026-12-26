@@ -25,7 +25,8 @@ stored on disk, logged, or put in argv (the SSE env override above is
 the one deliberate exception, operator-supplied).
 """
 import argparse, asyncio, contextlib, fcntl, hashlib, json, os, re, socket
-import struct, subprocess, sys, tempfile, time, urllib.request
+import http.client, struct, subprocess, sys, tempfile, time
+import urllib.parse
 from pathlib import Path
 
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
@@ -1305,14 +1306,115 @@ def _sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 
-def _http_stream(method, path, token, *, body_file=None, size=None):
-    req = urllib.request.Request(
-        _base_url() + path, method=method,
-        data=body_file,
-        headers={"Authorization": "Bearer " + token,
-                 **({"Content-Length": str(size)}
-                    if size is not None else {})})
-    return urllib.request.urlopen(req, timeout=FILE_TIMEOUT)
+def _proxy_for(scheme, host):
+    """Honor *_proxy/no_proxy env like urllib did (http.client does
+    not). Returns urlsplit of proxy or None for direct."""
+    no_proxy = (os.environ.get("no_proxy")
+                or os.environ.get("NO_PROXY") or "")
+    host_l = (host or "").lower()
+    for entry in no_proxy.split(","):
+        entry = entry.strip().lower().lstrip(".")
+        if not entry:
+            continue
+        if entry == "*" or host_l == entry or host_l.endswith("." + entry):
+            return None
+    raw = (os.environ.get(f"{scheme}_proxy")
+           or os.environ.get(f"{scheme.upper()}_PROXY")
+           or os.environ.get("all_proxy")
+           or os.environ.get("ALL_PROXY") or "")
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    proxy = urllib.parse.urlsplit(raw)
+    if not proxy.hostname:
+        raise RuntimeError("invalid proxy configuration")
+    # Only an explicit HTTP proxy is supported, independent of the
+    # destination scheme. https/socks/other proxy schemes are
+    # rejected here, before any socket is opened or proxy auth is
+    # constructed/sent, and never silently fall back to direct:
+    # treating an https:// proxy as a plain CONNECT endpoint would
+    # downgrade proxy TLS and expose Proxy-Authorization in clear
+    # (Dot PR8 R2 P1). Operators needing TLS-to-proxy or SOCKS
+    # must use a local HTTP proxy endpoint instead.
+    if proxy.scheme.lower() != "http":
+        raise RuntimeError(
+            f"unsupported proxy scheme {proxy.scheme!r}; "
+            "only http:// proxies are supported")
+    return proxy
+
+class _HttpStreamResponse:
+    """Minimal streaming response wrapper (read/status/context mgr)."""
+    def __init__(self, conn, resp):
+        self._conn, self._resp = conn, resp
+        self.status = resp.status
+    def read(self, n=-1):
+        return self._resp.read(n)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self._conn.close()
+        return False
+
+def _http_stream(method, path, token, *, body_file=None, size=None,
+                 extra_headers=None):
+    # http.client, not urllib.request: urllib forces
+    # "Connection: close", and live smoke 2026-12-26 showed the
+    # public proxy/Traefik path truncating FileResponse downloads
+    # under Connection:close (IncompleteRead 2372/5930 of 10400,
+    # consistent) while raw http.client/curl delivered byte-exact.
+    parts = urllib.parse.urlsplit(_base_url())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError("invalid MAILBOX_BASE_URL")
+    conn_cls = (http.client.HTTPSConnection if parts.scheme == "https"
+                else http.client.HTTPConnection)
+    proxy = _proxy_for(parts.scheme, parts.hostname)
+    if proxy is not None:
+        conn = conn_cls(proxy.hostname, proxy.port or 80,
+                        timeout=FILE_TIMEOUT)
+        if parts.scheme == "https":
+            tunnel_headers = {}
+            if proxy.username:
+                import base64 as _b64
+                cred = urllib.parse.unquote(proxy.username)
+                if proxy.password:
+                    cred += ":" + urllib.parse.unquote(proxy.password)
+                tunnel_headers["Proxy-Authorization"] = (
+                    "Basic " + _b64.b64encode(cred.encode()).decode())
+            conn.set_tunnel(parts.hostname, parts.port or 443,
+                            headers=tunnel_headers)
+    else:
+        conn = conn_cls(parts.hostname, parts.port, timeout=FILE_TIMEOUT)
+    headers = {"Authorization": "Bearer " + token}
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    if extra_headers:
+        headers.update(extra_headers)
+    full_path = (parts.path.rstrip("/") + path) or "/"
+    if proxy is not None and parts.scheme == "http":
+        # Plain-HTTP proxying uses absolute-form request target.
+        full_path = _base_url() + path
+        if proxy.username:
+            import base64 as _b64
+            cred = urllib.parse.unquote(proxy.username)
+            if proxy.password:
+                cred += ":" + urllib.parse.unquote(proxy.password)
+            headers["Proxy-Authorization"] = (
+                "Basic " + _b64.b64encode(cred.encode()).decode())
+    try:
+        conn.request(method, full_path, body=body_file, headers=headers)
+        resp = conn.getresponse()
+    except BaseException:
+        conn.close()
+        raise
+    if resp.status >= 400:
+        try:
+            resp.read(4096)
+        except Exception:
+            pass
+        conn.close()
+        raise RuntimeError(f"file HTTP {resp.status}")
+    return _HttpStreamResponse(conn, resp)
 
 def send_file(a, direct):
     path = Path(a.path)
@@ -1381,28 +1483,113 @@ def get_file(a, direct):
         "create_file_download", {"file_id": a.file_id}, direct))
     if created.get("status") != "ready":
         raise RuntimeError("create_file_download: not_found")
+    # Explicit metadata contract, zero-byte included: size is a
+    # non-negative int (bool excluded) and sha256 is 64 hex chars.
+    # Anything else discards before streaming/publishing.
+    _size, _sha = created.get("size"), created.get("sha256")
+    if (not isinstance(_size, int) or isinstance(_size, bool)
+            or _size < 0 or not isinstance(_sha, str)
+            or len(_sha) != 64
+            or any(c not in "0123456789abcdef" for c in _sha.lower())):
+        raise RuntimeError("create_file_download: invalid metadata")
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=out.name + ".",
                                suffix=".part")
     total, h = 0, hashlib.sha256()
     try:
-        with os.fdopen(fd, "wb") as fh, _http_stream(
-                "GET", created["download_path"],
-                created["download_token"]) as resp:
-            for chunk in iter(lambda: resp.read(256 * 1024), b""):
-                total += len(chunk)
-                if total > created["size"]:
-                    # Hard cap while streaming: a wrong/compromised
-                    # endpoint must not fill the disk before the
-                    # final size check runs.
-                    raise RuntimeError(
-                        "download exceeds declared size; discarded")
-                h.update(chunk)
-                fh.write(chunk)
-            fh.flush()
-            os.fsync(fh.fileno())
+        with os.fdopen(fd, "wb") as fh:
+            # Download token is reusable until expiry by design:
+            # resume with Range after a truncated stream instead of
+            # discarding progress (live proxy truncation smoke).
+            for attempt in range(8):
+                if total >= created["size"]:
+                    break
+                extra = ({"Range": f"bytes={total}-"}
+                         if total else None)
+                try:
+                    with _http_stream(
+                            "GET", created["download_path"],
+                            created["download_token"],
+                            extra_headers=extra) as resp:
+                        if total and getattr(resp, "status", 206) == 200:
+                            # Server ignored Range: restart cleanly.
+                            # Local seek/truncate failure is storage
+                            # fatal, never resumable network retry.
+                            try:
+                                fh.seek(0); fh.truncate()
+                            except OSError as exc:
+                                raise RuntimeError(
+                                    "download storage write failed; "
+                                    f"discarded: {exc}") from exc
+                            total, h = 0, hashlib.sha256()
+                        while True:
+                            try:
+                                chunk = resp.read(256 * 1024)
+                            except (OSError,
+                                    http.client.HTTPException):
+                                # Network truncation: resume from
+                                # total, which counts only bytes
+                                # fully written locally (below).
+                                break
+                            if not chunk:
+                                break
+                            if total + len(chunk) > created["size"]:
+                                # Hard cap while streaming: a wrong/
+                                # compromised endpoint must not fill
+                                # the disk before final size check.
+                                raise RuntimeError(
+                                    "download exceeds declared size; "
+                                    "discarded")
+                            # Local storage write FIRST, fully:
+                            # count/hash only after every byte is
+                            # written. A partial write / ENOSPC
+                            # here is fatal, never resumable --
+                            # counting first would let Range resume
+                            # skip unwritten bytes and publish a
+                            # truncated file under a matching
+                            # received-bytes hash (Dot PR8 P1).
+                            view = memoryview(chunk)
+                            while view:
+                                try:
+                                    written = fh.write(view)
+                                except OSError as exc:
+                                    raise RuntimeError(
+                                        "download storage write "
+                                        f"failed; discarded: {exc}"
+                                    ) from exc
+                                if not written:
+                                    raise RuntimeError(
+                                        "download storage write "
+                                        "failed; discarded: "
+                                        "short write")
+                                view = view[written:]
+                            total += len(chunk)
+                            h.update(chunk)
+                except (OSError, http.client.HTTPException):
+                    # Connect/request-phase network errors only;
+                    # storage errors above are RuntimeError.
+                    if total >= created["size"]:
+                        break
+                    if attempt == 7:
+                        raise
+                if total < created["size"] and attempt < 7:
+                    time.sleep(min(0.5 * (attempt + 1), 2.0))
+            try:
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                raise RuntimeError(
+                    f"download storage write failed; discarded: {exc}"
+                ) from exc
         if total != created["size"] or h.hexdigest() != created["sha256"]:
             raise RuntimeError("download size/sha256 mismatch; discarded")
+        # Re-read the temp file itself before atomic publish: the
+        # published bytes, not just received bytes, must match the
+        # declared length+SHA (partial-write false-success guard).
+        if (os.path.getsize(tmp) != created["size"]
+                or _sha256_file(tmp) != created["sha256"]):
+            raise RuntimeError(
+                "download temp file size/sha256 mismatch; discarded")
         if a.force:
             os.replace(tmp, out)
         else:
