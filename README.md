@@ -43,11 +43,20 @@ Legacy transports stay opt-in only: `MAILBOX_SECRET_PATH_COMPAT=1`
 path); Bearer principal on plain `/mcp` is the target transport. The
 server counts successful auth per mode (`bearer_principal`,
 `secret_path_principal`, `admin_path`, `bearer_admin`, plus `sse_*`
-variants) in memory, logs first use of each (mode, principal) pair as
-`mailbox-auth: first use mode=... principal=...` (never secrets), and
-exposes aggregate mode totals only as `auth_modes` in `/healthz`.
-Retire compat/admin only after the logs show no principal still using
-them; counters reset on restart, so judge from a full traffic window.
+variants) in memory, split by outcome so unlike events never inflate
+one number: `authenticated` (MCP auth passed; the RPC may still be
+forbidden/invalid), `authorized_rpc` (parseable RPC that also passed
+principal authorization; a subset, never double-counted in mode
+totals), and `stream_connect` (SSE subscriber actually registered —
+auth-only, wrong-method, invalid-recipient and over-cap attempts do
+not count). First use of each (mode, principal, outcome) is logged as
+`mailbox-auth: first use mode=... principal=... outcome=...` (never
+secrets). `/healthz` exposes aggregate totals only (`auth_modes`,
+`auth_outcomes`; no principal names/timing); the per-principal rows
+(count + first/last seen) are available to the admin transport only
+via the `auth_usage_inventory` MCP tool — scoped principals are
+denied it. Retire compat/admin only after a full traffic window shows
+no principal still using them; counters reset on restart.
 
 ## File attachments
 

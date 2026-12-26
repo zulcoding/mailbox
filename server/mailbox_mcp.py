@@ -224,36 +224,55 @@ _write_ms = []          # last 100 write durations for alerting
 _health_cache = {"at": 0.0, "count": 0}
 # Auth-mode usage inventory (compat migration): which transport each
 # principal still uses, so compat0/admin0 is decided from data, not
-# guesses. Counts + first/last seen per (mode, principal name); never
-# secrets. First use of a pair is logged once for operator grep.
+# guesses. Counts + first/last seen per (mode, principal, outcome);
+# never secrets. Outcomes keep unlike events apart instead of inflating
+# one number: "authenticated" = MCP auth passed (request may still be
+# forbidden/invalid RPC), "authorized_rpc" = parseable RPC that also
+# passed principal authorization, "stream_connect" = SSE subscriber
+# actually registered (not merely authenticated). First use of a triple
+# is logged once for operator grep.
 _auth_usage = {}
 _auth_usage_lock = threading.Lock()
 
-def _note_auth_usage(mode: str, name: str) -> None:
+def _note_auth_usage(mode: str, name: str,
+                     outcome: str = "authenticated") -> None:
     now = int(time.time())
     with _auth_usage_lock:
-        entry = _auth_usage.get((mode, name))
+        entry = _auth_usage.get((mode, name, outcome))
         if entry is None:
-            _auth_usage[(mode, name)] = {"count": 1, "first_seen": now,
-                                          "last_seen": now}
+            _auth_usage[(mode, name, outcome)] = {
+                "count": 1, "first_seen": now, "last_seen": now}
             first = True
         else:
             entry["count"] += 1
             entry["last_seen"] = now
             first = False
     if first:
-        print(f"mailbox-auth: first use mode={mode} principal={name}",
-              flush=True)
+        print(f"mailbox-auth: first use mode={mode} principal={name} "
+              f"outcome={outcome}", flush=True)
 
 def _auth_usage_snapshot() -> list:
     with _auth_usage_lock:
-        return [{"mode": mode, "principal": name, **entry}
-                for (mode, name), entry in sorted(_auth_usage.items())]
+        return [{"mode": mode, "principal": name, "outcome": outcome,
+                 **entry}
+                for (mode, name, outcome), entry
+                in sorted(_auth_usage.items())]
 
 def _auth_mode_totals() -> dict:
+    # Primary events only (one per authenticated MCP request / connected
+    # stream); authorized_rpc is a subset of authenticated and must not
+    # double-count the mode total.
     totals = {}
     for row in _auth_usage_snapshot():
-        totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
+        if row["outcome"] in ("authenticated", "stream_connect"):
+            totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
+    return totals
+
+def _auth_outcome_totals() -> dict:
+    totals = {}
+    for row in _auth_usage_snapshot():
+        key = f"{row['mode']}:{row['outcome']}"
+        totals[key] = totals.get(key, 0) + row["count"]
     return totals
 
 def _db():
@@ -795,22 +814,23 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
       an unknown secret (no oracle, no expanded transport authority).
     - TOKEN gate mirrors MCP for the admin path (presented-wrong or
       required-missing = 401; authenticated principals exempt).
-    Returns (status, principal_or_None); 200 = allowed."""
+    Returns (status, principal_or_None, mode_or_None); 200 = allowed.
+    Does NOT count usage: the caller notes stream_connect only after
+    the subscriber actually registers, so method/recipient/cap
+    rejections never inflate the inventory."""
     auth = headers.get("authorization", "")
     bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
     if secret_part is None:  # /events/stream, bearer only
         if not bearer:
-            return 401, None
+            return 401, None, None
         for cand in PRINCIPAL_PATHS.values():
             if hmac.compare_digest(bearer, cand["secret"]):
                 if recipient != cand["name"]:
-                    return 403, None
-                _note_auth_usage("sse_bearer_principal", cand["name"])
-                return 200, cand
+                    return 403, None, None
+                return 200, cand, "sse_bearer_principal"
         if ADMIN_ENABLED and TOKEN and hmac.compare_digest(bearer, TOKEN):
-            _note_auth_usage("sse_bearer_admin", "admin")
-            return 200, None
-        return 401, None
+            return 200, None, "sse_bearer_admin"
+        return 401, None, None
     principal = None
     for cand in PRINCIPAL_PATHS.values():
         if hmac.compare_digest(secret_part, cand["secret"]):
@@ -818,24 +838,22 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
             break
     is_admin = bool(SECRET) and hmac.compare_digest(secret_part, SECRET)
     if principal is None and not is_admin:
-        return 404, None
+        return 404, None, None
     if principal is not None and not SECRET_PATH_COMPAT:
-        return 404, None  # bearer-only default, uniform with unknown
+        return 404, None, None  # bearer-only default, uniform with unknown
     if is_admin and not ADMIN_ENABLED:
-        return 403, None  # legacy admin retired, same as MCP path
+        return 403, None, None  # legacy admin retired, same as MCP path
     if principal is not None and recipient != principal["name"]:
-        return 403, None
+        return 403, None, None
     if TOKEN and principal is None:
         presented = bearer or headers.get("x-api-key", "")
         required = os.environ.get("MAILBOX_TOKEN_REQUIRED") == "1"
         if (presented and not hmac.compare_digest(presented, TOKEN)) \
                 or (required and not presented):
-            return 401, None
-    if principal is not None:
-        _note_auth_usage("sse_secret_path_principal", principal["name"])
-    else:
-        _note_auth_usage("sse_admin_path", "admin")
-    return 200, principal
+            return 401, None, None
+    mode = ("sse_secret_path_principal" if principal is not None
+            else "sse_admin_path")
+    return 200, principal, mode
 
 async def _handle_sse(scope, receive, send, headers: dict) -> None:
     parts = scope["path"].strip("/").split("/")
@@ -844,7 +862,8 @@ async def _handle_sse(scope, receive, send, headers: dict) -> None:
     query = urllib.parse.parse_qs(
         scope.get("query_string", b"").decode("utf-8", "replace"))
     recipient = _norm_name((query.get("recipient") or [""])[0])
-    status, _principal = _sse_authenticate(secret_part, recipient, headers)
+    status, _principal, sse_mode = _sse_authenticate(
+        secret_part, recipient, headers)
     if status != 200:
         error = {401: "unauthorized", 403: "forbidden"}.get(
             status, "not_found")
@@ -860,6 +879,9 @@ async def _handle_sse(scope, receive, send, headers: dict) -> None:
     if not _sse_register(sub):
         return await JSONResponse({"error": "too_many_subscribers"},
                                   status_code=429)(scope, receive, send)
+    _note_auth_usage(sse_mode,
+                     _principal["name"] if _principal else "admin",
+                     outcome="stream_connect")
     try:
         response = StreamingResponse(
             _sse_stream(sub), media_type="text/event-stream",
@@ -982,6 +1004,7 @@ async def healthz(request: Request):
                          # Aggregate auth-mode totals only (no principal
                          # names/timing): compat0 readiness at a glance.
                          "auth_modes": _auth_mode_totals(),
+                         "auth_outcomes": _auth_outcome_totals(),
                          "write_avg_ms": round(avg, 1)})
 
 @mcp.custom_route("/setup/{token}", methods=["GET"])
@@ -1197,6 +1220,17 @@ async def slack_dot_token_setup(request: Request):
           f"(ends ...{dot_token[-4:]})", flush=True)
     return PlainTextResponse(
         f"saved (ends ...{dot_token[-4:]}). Setup page now disabled.")
+
+@mcp.tool()
+def auth_usage_inventory() -> str:
+    """Compat-migration inventory (admin only; scoped principals are
+    denied by the principal allowlist): per (mode, principal, outcome)
+    count + first/last seen since process start. No secrets. Judge
+    compat0/admin0 from a full traffic window; counters reset on
+    restart."""
+    return json.dumps({"rows": _auth_usage_snapshot(),
+                       "auth_modes": _auth_mode_totals(),
+                       "auth_outcomes": _auth_outcome_totals()})
 
 @mcp.tool()
 def ping() -> str:
@@ -2275,7 +2309,10 @@ class _EventsMiddleware:
                             scope, receive, send)
                 if principal is None:
                     auth_mode = "bearer_admin"
-        if principal:
+        if principal or auth_mode == "bearer_admin":
+            # Bearer-admin on plain /mcp is the admin migration target
+            # (off the secret path); without this rewrite it fell into
+            # the unauthenticated-/mcp 401 below despite valid TOKEN.
             scope = dict(scope, path=MCP_PATH,
                          raw_path=MCP_PATH.encode())
             path = MCP_PATH
@@ -2331,6 +2368,13 @@ class _EventsMiddleware:
                                      "message": "forbidden for this principal"}}
                 return await JSONResponse(payload, status_code=403)(
                     scope, receive, send)
+            if auth_mode is not None and isinstance(rpc_method, str):
+                # Subset of "authenticated": parseable RPC that passed
+                # principal authorization (tool result may still error).
+                _note_auth_usage(
+                    auth_mode,
+                    principal["name"] if principal else "admin",
+                    outcome="authorized_rpc")
             if rpc_method in ("events/list", "events/subscribe",
                               "events/unsubscribe"):
                 try:
