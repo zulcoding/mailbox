@@ -2374,7 +2374,7 @@ class _EventsMiddleware:
                     if TOKEN and hmac.compare_digest(presented, TOKEN):
                         _note_auth_usage("bearer_admin", "admin",
                                          outcome="rejected_disabled")
-                    elif path == MCP_PATH and not ADMIN_ENABLED:
+                    elif SECRET and path == MCP_PATH and not ADMIN_ENABLED:
                         # Known admin secret path + stale/unknown bearer:
                         # the bearer itself is unknown (never counted),
                         # but the legacy-path straggler must stay visible.
@@ -2397,9 +2397,11 @@ class _EventsMiddleware:
                          raw_path=MCP_PATH.encode())
             path = MCP_PATH
         elif path == MCP_PATH and not ADMIN_ENABLED:
-            # Legacy admin retired: admin secret path denied outright.
-            _note_auth_usage("admin_path", "admin",
-                             outcome="rejected_disabled")
+            # Keep the 403 even when MCP_PATH aliases /mcp, but only
+            # count a straggler if an admin secret path was configured.
+            if SECRET:
+                _note_auth_usage("admin_path", "admin",
+                                 outcome="rejected_disabled")
             return await JSONResponse(
                 {"error": "forbidden"}, status_code=403)(
                     scope, receive, send)

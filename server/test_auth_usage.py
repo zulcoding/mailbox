@@ -289,6 +289,28 @@ async def main():
         health_before, health_after)
     print("rejected_disabled stragglers counted, unknown ignored ok")
     print("healthz rejected_disabled oracle closed, admin-only ok")
+
+    # With no secret, MCP_PATH aliases /mcp, not a known admin path.
+    os.environ.pop("MAILBOX_PATH_SECRET")
+    os.environ["MAILBOX_ADMIN_ENABLED"] = "0"
+    try:
+        no_secret_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(no_secret_mod)
+    finally:
+        os.environ["MAILBOX_PATH_SECRET"] = ADMIN
+        os.environ["MAILBOX_ADMIN_ENABLED"] = "1"
+    app = no_secret_mod._EventsMiddleware(_dummy_app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://t") as client:
+        r = await client.post("/mcp", json=ping, headers={
+            "Authorization": "Bearer unknown-secret-0123456789"})
+        assert (r.status_code, r.content) == (401, b'{"error":"unauthorized"}')
+        r = await client.post("/mcp", json=ping)
+        assert (r.status_code, r.content) == (403, b'{"error":"forbidden"}')
+    rows = no_secret_mod._auth_usage_snapshot()
+    assert rows == [], rows
+    print("unset admin secret: plain /mcp rejections not counted")
     print("auth usage tests PASS")
 
 
