@@ -27,6 +27,9 @@ jobs:
         env:
           MAILBOX_DAEMON_SSE: "0"  # tests must never dial live SSE
         run: python -m unittest test_mailbox_daemon test_mailbox_files -v
+      - name: Bridge tests (fake backend, stdlib only)
+        working-directory: bridge
+        run: python -m unittest test_bridge -v
       - name: Secret scan self-test (synthetic token must reject without leaking)
         run: |
           set +e
