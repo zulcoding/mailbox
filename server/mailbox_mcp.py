@@ -183,6 +183,46 @@ if not PRINCIPAL_PATHS and not ADMIN_ENABLED:
         "migration admin with MAILBOX_ADMIN_ENABLED=1")
 SECRET_PATH_COMPAT = _flag("MAILBOX_SECRET_PATH_COMPAT")
 
+def _validate_auth_config(*, admin_enabled: bool, secret: str,
+                          token: str, token_required: bool,
+                          has_principals: bool):
+    """Startup auth matrix (Astra #11): return an error string or None.
+
+    The legacy admin opt-in must never start without an effective
+    mandatory credential. With no roster, no path secret and no
+    mandatory bearer token, MCP_PATH collapses to public /mcp and the
+    middleware would label unauthenticated requests admin_path.
+    Messages name env vars only, never credential values."""
+    if token_required and not token:
+        return ("MAILBOX_TOKEN_REQUIRED=1 but MAILBOX_TOKEN is unset; "
+                "the token gate would silently stay off")
+    if not admin_enabled:
+        return None
+    if secret and (len(secret) < 24 or "/" in secret
+                   or any(c.isspace() for c in secret)):
+        return ("MAILBOX_PATH_SECRET is invalid for admin mode "
+                "(need >=24 chars, no slash/whitespace)")
+    if token and len(token) < 24:
+        return ("MAILBOX_TOKEN is too short for admin bearer access "
+                "(need >=24 chars)")
+    if not secret and not token:
+        return ("MAILBOX_ADMIN_ENABLED=1 but neither "
+                "MAILBOX_PATH_SECRET nor MAILBOX_TOKEN is set; "
+                "admin would have no credential")
+    if not secret and not has_principals and not token_required:
+        return ("MAILBOX_ADMIN_ENABLED=1 without a principal roster "
+                "or MAILBOX_PATH_SECRET requires "
+                "MAILBOX_TOKEN_REQUIRED=1; otherwise /mcp is public")
+    return None
+
+_auth_config_error = _validate_auth_config(
+    admin_enabled=ADMIN_ENABLED, secret=SECRET, token=TOKEN,
+    token_required=_flag("MAILBOX_TOKEN_REQUIRED"),
+    has_principals=bool(PRINCIPAL_PATHS))
+if _auth_config_error:
+    raise SystemExit(f"mailbox: invalid auth configuration: "
+                     f"{_auth_config_error}")
+
 def _send_to_for(name: str) -> set:
     princ = PRINCIPALS_BY_NAME.get(name)
     return princ["send_to"] if princ else DEFAULT_SEND_TO.get(name, set())
