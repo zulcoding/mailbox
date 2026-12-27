@@ -207,10 +207,24 @@ async def main():
                 r_known.status_code, r_unknown.status_code)
             r = await client.post(f"/{ADMIN}/mcp", json=ping)
             assert r.status_code == 403, r.status_code
+            # Astra P2: legacy admin path + stale/unknown bearer must
+            # still count the known admin-path straggler (401 response
+            # unchanged); it used to return before admin accounting.
+            r = await client.post(f"/{ADMIN}/mcp", json=ping, headers={
+                "Authorization": "Bearer <redacted>"})
+            assert r.status_code == 401, r.status_code
+            # unknown path + stale bearer: nothing known, never counted
+            r = await client.post(
+                "/unknown-secret-0123456789/mcp", json=ping, headers={
+                    "Authorization": "Bearer <redacted>"})
+            assert r.status_code == 401, r.status_code
             r = await client.post("/mcp", json=ping, headers={
                 "Authorization": f"Bearer {mod.TOKEN}"})
             assert r.status_code == 401, r.status_code
         assert mod._sse_authenticate(DOT, "dot", {})[0] == 404
+        # Astra P2: SSE admin known-disabled is 403 (mirrors MCP legacy
+        # admin), NOT byte-identical to unknown-secret 404; only the
+        # principal secret-path (404) and bearer-admin (401) are uniform.
         assert mod._sse_authenticate(ADMIN, "muse", {})[0] == 403
         assert mod._sse_authenticate(
             None, "muse",
@@ -224,7 +238,9 @@ async def main():
     rows = _rows()
     assert rows[("secret_path_principal", "dot",
                  "rejected_disabled")] == 1, rows
-    assert rows[("admin_path", "admin", "rejected_disabled")] == 1, rows
+    # no-bearer 403 + stale-bearer 401 on the known admin path = 2;
+    # the unknown-path stale bearer above added nothing.
+    assert rows[("admin_path", "admin", "rejected_disabled")] == 2, rows
     assert rows[("bearer_admin", "admin", "rejected_disabled")] == 1, rows
     assert rows[("sse_secret_path_principal", "dot",
                  "rejected_disabled")] == 1, rows
@@ -239,7 +255,9 @@ async def main():
     for mode in ("secret_path_principal", "admin_path", "bearer_admin",
                  "sse_secret_path_principal", "sse_admin_path",
                  "sse_bearer_admin"):
-        assert inv["auth_outcomes"][f"{mode}:rejected_disabled"] == 1, inv
+        expected = 2 if mode == "admin_path" else 1
+        assert inv["auth_outcomes"][
+            f"{mode}:rejected_disabled"] == expected, inv
     assert mod._auth_outcome_totals(
         include_rejected_disabled=True)[
             "secret_path_principal:rejected_disabled"] == 1, rows
@@ -257,7 +275,7 @@ async def main():
     # default (healthz) mode totals stay rejected-free
     assert mod._auth_mode_totals()["admin_path"] == 2, rows
     assert mod._auth_mode_totals(
-        include_rejected_disabled=True)["admin_path"] == 3, rows
+        include_rejected_disabled=True)["admin_path"] == 4, rows
     # ...but unauthenticated /healthz must not: a rejected counter there
     # oracles known vs unknown credentials on retired transports. After
     # all six known-credential probes (+ unknowns), healthz auth totals

@@ -293,7 +293,9 @@ def _auth_outcome_totals(
     # rejected_disabled is admin-only: on the unauthenticated /healthz
     # surface it would be a known-vs-unknown credential oracle (probe a
     # retired transport, watch the counter move), defeating the uniform
-    # response. Only the admin inventory tool may include it.
+    # response on the paths that have one (principal secret-path /
+    # bearer-admin; admin path is 403-vs-404 distinguishable already).
+    # Only the admin inventory tool may include it.
     totals = {}
     for row in _auth_usage_snapshot():
         if row["outcome"] == "rejected_disabled" \
@@ -847,8 +849,12 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
     only after the subscriber actually registers, so method/recipient/
     cap rejections never inflate the inventory. The one exception is
     rejected_disabled (known credential, retired transport), noted
-    here because only this function knows both facts; the response
-    stays byte-identical to the unknown-credential case."""
+    here because only this function knows both facts. Response
+    uniformity is per-path, not blanket (Astra P2): principal
+    secret-path (404) and bearer-admin (401) stay byte-identical to
+    the unknown-credential case, but the SSE admin path deliberately
+    mirrors the MCP legacy admin path -- known-disabled returns 403
+    vs unknown-secret 404, so that one IS distinguishable."""
     auth = headers.get("authorization", "")
     bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
     if secret_part is None:  # /events/stream, bearer only
@@ -880,7 +886,9 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
     if is_admin and not ADMIN_ENABLED:
         _note_auth_usage("sse_admin_path", "admin",
                          outcome="rejected_disabled")
-        return 403, None, None  # legacy admin retired, same as MCP path
+        # legacy admin retired, same as MCP path: 403, NOT uniform
+        # with the unknown-secret 404 above (see docstring).
+        return 403, None, None
     if principal is not None and recipient != principal["name"]:
         return 403, None, None
     if TOKEN and principal is None:
@@ -2365,6 +2373,16 @@ class _EventsMiddleware:
                         and hmac.compare_digest(presented, TOKEN)):
                     if TOKEN and hmac.compare_digest(presented, TOKEN):
                         _note_auth_usage("bearer_admin", "admin",
+                                         outcome="rejected_disabled")
+                    elif path == MCP_PATH and not ADMIN_ENABLED:
+                        # Known admin secret path + stale/unknown bearer:
+                        # the bearer itself is unknown (never counted),
+                        # but the legacy-path straggler must stay visible.
+                        # This 401 used to return before the admin_path
+                        # accounting below, hiding it (Astra P2). Response
+                        # unchanged; one count per request (a known TOKEN
+                        # bearer counts as bearer_admin above instead).
+                        _note_auth_usage("admin_path", "admin",
                                          outcome="rejected_disabled")
                     return await JSONResponse(
                         {"error": "unauthorized"}, status_code=401)(
