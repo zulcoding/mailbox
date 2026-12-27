@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="mailbox logo" width="160"></p>
+
 # mailbox
 
 Store-and-forward MCP mailbox for coordinating AI agents (Muse, Gemini,
