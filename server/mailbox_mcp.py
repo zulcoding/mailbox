@@ -229,10 +229,23 @@ _health_cache = {"at": 0.0, "count": 0}
 # one number: "authenticated" = MCP auth passed (request may still be
 # forbidden/invalid RPC), "authorized_rpc" = parseable RPC that also
 # passed principal authorization, "stream_connect" = SSE subscriber
-# actually registered (not merely authenticated). First use of a triple
-# is logged once for operator grep.
+# actually registered (not merely authenticated). "rejected_disabled"
+# counts a known credential presented on a retired transport (compat
+# or admin switched off) so stragglers stay visible after compat0 /
+# admin0; the response is unchanged and unknown credentials are never
+# counted (attacker-controlled names must not enter the inventory).
+# First use of a triple is logged once for operator grep. Counters are
+# in-memory and reset on restart, so the window start travels with
+# every snapshot: a "full traffic window" claim is only as good as
+# window_seconds, never assumed.
 _auth_usage = {}
 _auth_usage_lock = threading.Lock()
+_auth_usage_started_at = int(time.time())
+
+def _auth_window() -> dict:
+    now = int(time.time())
+    return {"started_at": _auth_usage_started_at, "now": now,
+            "window_seconds": max(0, now - _auth_usage_started_at)}
 
 def _note_auth_usage(mode: str, name: str,
                      outcome: str = "authenticated") -> None:
@@ -258,19 +271,36 @@ def _auth_usage_snapshot() -> list:
                 for (mode, name, outcome), entry
                 in sorted(_auth_usage.items())]
 
-def _auth_mode_totals() -> dict:
+def _auth_mode_totals(
+        include_rejected_disabled: bool = False) -> dict:
     # Primary events only (one per authenticated MCP request / connected
     # stream); authorized_rpc is a subset of authenticated and must not
-    # double-count the mode total.
+    # double-count the mode total. The admin inventory opts in to
+    # rejected_disabled so its auth_modes reconcile with auth_outcomes
+    # (which carry rejected_disabled there); /healthz must not, where a
+    # moving rejected counter would oracle known vs unknown credentials.
+    outcomes = ("authenticated", "stream_connect")
+    if include_rejected_disabled:
+        outcomes += ("rejected_disabled",)
     totals = {}
     for row in _auth_usage_snapshot():
-        if row["outcome"] in ("authenticated", "stream_connect"):
+        if row["outcome"] in outcomes:
             totals[row["mode"]] = totals.get(row["mode"], 0) + row["count"]
     return totals
 
-def _auth_outcome_totals() -> dict:
+def _auth_outcome_totals(
+        include_rejected_disabled: bool = False) -> dict:
+    # rejected_disabled is admin-only: on the unauthenticated /healthz
+    # surface it would be a known-vs-unknown credential oracle (probe a
+    # retired transport, watch the counter move), defeating the uniform
+    # response on the paths that have one (principal secret-path /
+    # bearer-admin; admin path is 403-vs-404 distinguishable already).
+    # Only the admin inventory tool may include it.
     totals = {}
     for row in _auth_usage_snapshot():
+        if row["outcome"] == "rejected_disabled" \
+                and not include_rejected_disabled:
+            continue
         key = f"{row['mode']}:{row['outcome']}"
         totals[key] = totals.get(key, 0) + row["count"]
     return totals
@@ -815,9 +845,16 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
     - TOKEN gate mirrors MCP for the admin path (presented-wrong or
       required-missing = 401; authenticated principals exempt).
     Returns (status, principal_or_None, mode_or_None); 200 = allowed.
-    Does NOT count usage: the caller notes stream_connect only after
-    the subscriber actually registers, so method/recipient/cap
-    rejections never inflate the inventory."""
+    Does NOT count successful usage: the caller notes stream_connect
+    only after the subscriber actually registers, so method/recipient/
+    cap rejections never inflate the inventory. The one exception is
+    rejected_disabled (known credential, retired transport), noted
+    here because only this function knows both facts. Response
+    uniformity is per-path, not blanket (Astra P2): principal
+    secret-path (404) and bearer-admin (401) stay byte-identical to
+    the unknown-credential case, but the SSE admin path deliberately
+    mirrors the MCP legacy admin path -- known-disabled returns 403
+    vs unknown-secret 404, so that one IS distinguishable."""
     auth = headers.get("authorization", "")
     bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
     if secret_part is None:  # /events/stream, bearer only
@@ -830,6 +867,9 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
                 return 200, cand, "sse_bearer_principal"
         if ADMIN_ENABLED and TOKEN and hmac.compare_digest(bearer, TOKEN):
             return 200, None, "sse_bearer_admin"
+        if TOKEN and hmac.compare_digest(bearer, TOKEN):
+            _note_auth_usage("sse_bearer_admin", "admin",
+                             outcome="rejected_disabled")
         return 401, None, None
     principal = None
     for cand in PRINCIPAL_PATHS.values():
@@ -840,9 +880,15 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
     if principal is None and not is_admin:
         return 404, None, None
     if principal is not None and not SECRET_PATH_COMPAT:
+        _note_auth_usage("sse_secret_path_principal", principal["name"],
+                         outcome="rejected_disabled")
         return 404, None, None  # bearer-only default, uniform with unknown
     if is_admin and not ADMIN_ENABLED:
-        return 403, None, None  # legacy admin retired, same as MCP path
+        _note_auth_usage("sse_admin_path", "admin",
+                         outcome="rejected_disabled")
+        # legacy admin retired, same as MCP path: 403, NOT uniform
+        # with the unknown-secret 404 above (see docstring).
+        return 403, None, None
     if principal is not None and recipient != principal["name"]:
         return 403, None, None
     if TOKEN and principal is None:
@@ -1055,8 +1101,15 @@ async def healthz(request: Request):
                          "store": "sqlite-wal",
                          # Aggregate auth-mode totals only (no principal
                          # names/timing): compat0 readiness at a glance.
+                         # rejected_disabled excluded (admin-only): here
+                         # it would oracle known vs unknown credentials.
                          "auth_modes": _auth_mode_totals(),
                          "auth_outcomes": _auth_outcome_totals(),
+                         # Window length only (no start timestamp on the
+                         # aggregate surface): counters reset on restart,
+                         # so totals mean nothing without their window.
+                         "auth_window_seconds":
+                             _auth_window()["window_seconds"],
                          "write_avg_ms": round(avg, 1)})
 
 @mcp.custom_route("/setup/{token}", methods=["GET"])
@@ -1279,10 +1332,18 @@ def auth_usage_inventory() -> str:
     denied by the principal allowlist): per (mode, principal, outcome)
     count + first/last seen since process start. No secrets. Judge
     compat0/admin0 from a full traffic window; counters reset on
-    restart."""
-    return json.dumps({"rows": _auth_usage_snapshot(),
-                       "auth_modes": _auth_mode_totals(),
-                       "auth_outcomes": _auth_outcome_totals()})
+    restart, so check window_seconds before trusting the totals.
+    outcome=rejected_disabled rows are known credentials still trying
+    a retired transport."""
+    return json.dumps({"window": _auth_window(),
+                       "rows": _auth_usage_snapshot(),
+                       # Include rejected_disabled here (admin-only) so
+                       # auth_modes reconcile with auth_outcomes below;
+                       # /healthz keeps both rejected-free.
+                       "auth_modes": _auth_mode_totals(
+                           include_rejected_disabled=True),
+                       "auth_outcomes": _auth_outcome_totals(
+                           include_rejected_disabled=True)})
 
 @mcp.tool()
 def ping() -> str:
@@ -2343,6 +2404,12 @@ class _EventsMiddleware:
             principal = PRINCIPAL_PATHS.get(path)
             if principal is not None:
                 auth_mode = "secret_path_principal"
+        elif path in PRINCIPAL_PATHS:
+            # Known principal still on the retired secret path: count
+            # the straggler, change nothing about the response.
+            _note_auth_usage("secret_path_principal",
+                             PRINCIPAL_PATHS[path]["name"],
+                             outcome="rejected_disabled")
         if principal is None and path in ("/mcp", MCP_PATH):
             auth = headers.get("authorization", "")
             presented = auth[7:] if auth.lower().startswith("bearer ") \
@@ -2356,6 +2423,19 @@ class _EventsMiddleware:
                 if principal is None and not (
                         ADMIN_ENABLED and TOKEN
                         and hmac.compare_digest(presented, TOKEN)):
+                    if TOKEN and hmac.compare_digest(presented, TOKEN):
+                        _note_auth_usage("bearer_admin", "admin",
+                                         outcome="rejected_disabled")
+                    elif SECRET and path == MCP_PATH and not ADMIN_ENABLED:
+                        # Known admin secret path + stale/unknown bearer:
+                        # the bearer itself is unknown (never counted),
+                        # but the legacy-path straggler must stay visible.
+                        # This 401 used to return before the admin_path
+                        # accounting below, hiding it (Astra P2). Response
+                        # unchanged; one count per request (a known TOKEN
+                        # bearer counts as bearer_admin above instead).
+                        _note_auth_usage("admin_path", "admin",
+                                         outcome="rejected_disabled")
                     return await JSONResponse(
                         {"error": "unauthorized"}, status_code=401)(
                             scope, receive, send)
@@ -2369,7 +2449,11 @@ class _EventsMiddleware:
                          raw_path=MCP_PATH.encode())
             path = MCP_PATH
         elif path == MCP_PATH and not ADMIN_ENABLED:
-            # Legacy admin retired: admin secret path denied outright.
+            # Keep the 403 even when MCP_PATH aliases /mcp, but only
+            # count a straggler if an admin secret path was configured.
+            if SECRET:
+                _note_auth_usage("admin_path", "admin",
+                                 outcome="rejected_disabled")
             return await JSONResponse(
                 {"error": "forbidden"}, status_code=403)(
                     scope, receive, send)

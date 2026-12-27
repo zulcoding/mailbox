@@ -181,6 +181,136 @@ async def main():
         "method": "tools/call",
         "params": {"name": "auth_usage_inventory", "arguments": {}}})
     print("snapshot secret-free, healthz aggregate-only, tool admin ok")
+
+    # window provenance: totals are meaningless without their window
+    assert inv["window"]["started_at"] <= inv["window"]["now"], inv
+    assert inv["window"]["window_seconds"] >= 0, inv
+    assert isinstance(body["auth_window_seconds"], int), body
+    assert body["auth_window_seconds"] >= 0, body
+    print("window provenance ok")
+
+    # rejected_disabled: known credential on a retired transport is
+    # counted (straggler visibility after compat0/admin0), response
+    # unchanged, unknown credentials never counted, primary totals
+    # not inflated.
+    health_before = json.loads((await mod.healthz(None)).body)
+    mod.SECRET_PATH_COMPAT = False
+    mod.ADMIN_ENABLED = False
+    mod.TOKEN = "token-0123456789abcdef0123"
+    try:
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://t") as client:
+            r_known = await client.post(f"/{DOT}/mcp", json=ping)
+            r_unknown = await client.post(
+                "/unknown-secret-0123456789/mcp", json=ping)
+            assert r_known.status_code == r_unknown.status_code, (
+                r_known.status_code, r_unknown.status_code)
+            r = await client.post(f"/{ADMIN}/mcp", json=ping)
+            assert r.status_code == 403, r.status_code
+            # Astra P2: legacy admin path + stale/unknown bearer must
+            # still count the known admin-path straggler (401 response
+            # unchanged); it used to return before admin accounting.
+            r = await client.post(f"/{ADMIN}/mcp", json=ping, headers={
+                "Authorization": "Bearer <redacted>"})
+            assert r.status_code == 401, r.status_code
+            # unknown path + stale bearer: nothing known, never counted
+            r = await client.post(
+                "/unknown-secret-0123456789/mcp", json=ping, headers={
+                    "Authorization": "Bearer <redacted>"})
+            assert r.status_code == 401, r.status_code
+            r = await client.post("/mcp", json=ping, headers={
+                "Authorization": f"Bearer {mod.TOKEN}"})
+            assert r.status_code == 401, r.status_code
+        assert mod._sse_authenticate(DOT, "dot", {})[0] == 404
+        # Astra P2: SSE admin known-disabled is 403 (mirrors MCP legacy
+        # admin), NOT byte-identical to unknown-secret 404; only the
+        # principal secret-path (404) and bearer-admin (401) are uniform.
+        assert mod._sse_authenticate(ADMIN, "muse", {})[0] == 403
+        assert mod._sse_authenticate(
+            None, "muse",
+            {"authorization": f"Bearer {mod.TOKEN}"})[0] == 401
+        assert mod._sse_authenticate(
+            "unknown-secret-0123456789", "muse", {})[0] == 404
+    finally:
+        mod.SECRET_PATH_COMPAT = True
+        mod.ADMIN_ENABLED = True
+        mod.TOKEN = ""
+    rows = _rows()
+    assert rows[("secret_path_principal", "dot",
+                 "rejected_disabled")] == 1, rows
+    # no-bearer 403 + stale-bearer 401 on the known admin path = 2;
+    # the unknown-path stale bearer above added nothing.
+    assert rows[("admin_path", "admin", "rejected_disabled")] == 2, rows
+    assert rows[("bearer_admin", "admin", "rejected_disabled")] == 1, rows
+    assert rows[("sse_secret_path_principal", "dot",
+                 "rejected_disabled")] == 1, rows
+    assert rows[("sse_admin_path", "admin", "rejected_disabled")] == 1, rows
+    assert rows[("sse_bearer_admin", "admin",
+                 "rejected_disabled")] == 1, rows
+    assert not any("unknown" in name for _, name, _ in rows), rows
+    # rejected attempts never inflate primary mode totals
+    assert mod._auth_mode_totals()["secret_path_principal"] == 1, rows
+    # admin-only surface carries all six rejected_disabled paths...
+    inv = json.loads(mod.auth_usage_inventory())
+    for mode in ("secret_path_principal", "admin_path", "bearer_admin",
+                 "sse_secret_path_principal", "sse_admin_path",
+                 "sse_bearer_admin"):
+        expected = 2 if mode == "admin_path" else 1
+        assert inv["auth_outcomes"][
+            f"{mode}:rejected_disabled"] == expected, inv
+    assert mod._auth_outcome_totals(
+        include_rejected_disabled=True)[
+            "secret_path_principal:rejected_disabled"] == 1, rows
+    # admin totals reconcile: auth_modes (incl. rejected_disabled)
+    # equals auth_outcomes minus the authorized_rpc subset, per mode.
+    for mode in ("secret_path_principal", "admin_path", "bearer_admin",
+                 "sse_secret_path_principal", "sse_admin_path",
+                 "sse_bearer_admin"):
+        outcome_sum = sum(
+            count for key, count in inv["auth_outcomes"].items()
+            if key.startswith(f"{mode}:")
+            and not key.endswith(":authorized_rpc"))
+        assert inv["auth_modes"].get(mode, 0) == outcome_sum, (
+            mode, inv["auth_modes"], inv["auth_outcomes"])
+    # default (healthz) mode totals stay rejected-free
+    assert mod._auth_mode_totals()["admin_path"] == 2, rows
+    assert mod._auth_mode_totals(
+        include_rejected_disabled=True)["admin_path"] == 4, rows
+    # ...but unauthenticated /healthz must not: a rejected counter there
+    # oracles known vs unknown credentials on retired transports. After
+    # all six known-credential probes (+ unknowns), healthz auth totals
+    # are byte-identical to before and carry no rejected key at all.
+    health_after = json.loads((await mod.healthz(None)).body)
+    assert not any(k.endswith(":rejected_disabled")
+                   for k in health_after["auth_outcomes"]), health_after
+    assert health_after["auth_outcomes"] == \
+        health_before["auth_outcomes"], (health_before, health_after)
+    assert health_after["auth_modes"] == health_before["auth_modes"], (
+        health_before, health_after)
+    print("rejected_disabled stragglers counted, unknown ignored ok")
+    print("healthz rejected_disabled oracle closed, admin-only ok")
+
+    # With no secret, MCP_PATH aliases /mcp, not a known admin path.
+    os.environ.pop("MAILBOX_PATH_SECRET")
+    os.environ["MAILBOX_ADMIN_ENABLED"] = "0"
+    try:
+        no_secret_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(no_secret_mod)
+    finally:
+        os.environ["MAILBOX_PATH_SECRET"] = ADMIN
+        os.environ["MAILBOX_ADMIN_ENABLED"] = "1"
+    app = no_secret_mod._EventsMiddleware(_dummy_app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://t") as client:
+        r = await client.post("/mcp", json=ping, headers={
+            "Authorization": "Bearer unknown-secret-0123456789"})
+        assert (r.status_code, r.content) == (401, b'{"error":"unauthorized"}')
+        r = await client.post("/mcp", json=ping)
+        assert (r.status_code, r.content) == (403, b'{"error":"forbidden"}')
+    rows = no_secret_mod._auth_usage_snapshot()
+    assert rows == [], rows
+    print("unset admin secret: plain /mcp rejections not counted")
     print("auth usage tests PASS")
 
 
