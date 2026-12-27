@@ -17,6 +17,7 @@ jobs:
         run: pip install -r server/requirements.txt httpx==0.28.1
       - name: Server tests (temp fixtures only)
         run: |
+          python server/test_startup_auth.py
           python server/test_sse.py
           python server/test_auth_usage.py
           python server/test_r13_compat.py

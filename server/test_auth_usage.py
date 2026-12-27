@@ -5,7 +5,7 @@ is not counted; authenticated != authorized_rpc != stream_connect;
 /healthz exposes aggregate totals only (no names); the per-principal
 inventory tool is admin-only (scoped principals denied).
 """
-import asyncio, importlib.util, json, os, tempfile
+import asyncio, importlib.util, json, logging, os, tempfile
 from pathlib import Path
 
 tmp = tempfile.mkdtemp(prefix="mbauth-")
@@ -14,6 +14,8 @@ store.write_text("[]")
 os.environ["MAILBOX_STORE"] = str(store)
 os.environ["MAILBOX_PATH_SECRET"] = "admin-secret-0123456789abcdef"
 os.environ["MAILBOX_ADMIN_ENABLED"] = "1"
+os.environ.pop("MAILBOX_TOKEN", None)
+os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
 os.environ["MAILBOX_SECRET_PATH_COMPAT"] = "1"
 os.environ["MAILBOX_PRINCIPAL_SECRETS_JSON"] = json.dumps({
     "muse": {"secret": "muse-secret-0123456789abcdef",
@@ -28,6 +30,7 @@ spec.loader.exec_module(mod)
 
 import httpx
 
+logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs carry fixtures
 ADMIN = "admin-secret-0123456789abcdef"
 MUSE = "muse-secret-0123456789abcdef"
 DOT = "dot-secret-0123456789abcdef0"
@@ -84,7 +87,7 @@ async def main():
 
     # bearer-admin route + MAILBOX_TOKEN_REQUIRED rejection
     mod.TOKEN = "token-0123456789abcdef0123"
-    os.environ["MAILBOX_TOKEN_REQUIRED"] = "1"
+    mod.TOKEN_REQUIRED = True
     try:
         async with httpx.AsyncClient(transport=transport,
                                      base_url="http://t") as client:
@@ -103,7 +106,7 @@ async def main():
                 "X-API-Key": mod.TOKEN})
             assert r.status_code == 200, r.status_code
     finally:
-        os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
+        mod.TOKEN_REQUIRED = False
         mod.TOKEN = ""
     rows = _rows()
     assert rows[("bearer_admin", "admin", "authenticated")] == 1, rows
