@@ -200,6 +200,10 @@ def _validate_auth_config(*, admin_enabled: bool, secret: str,
     # FastMCP installs MCP_PATH as a route even when admin is disabled.
     if "{" in secret or "}" in secret:
         return "MAILBOX_PATH_SECRET must not contain route-template braces"
+    # SSE compares the configured path secret even before checking admin mode.
+    # Require ASCII for that comparison and exclude controls from the URL.
+    if re.search(r"[^\x20-\x7e]", secret):
+        return "MAILBOX_PATH_SECRET must contain only printable ASCII"
     if not admin_enabled:
         return None
     if secret and (len(secret) < 24 or "/" in secret
@@ -208,6 +212,11 @@ def _validate_auth_config(*, admin_enabled: bool, secret: str,
                 "(need >=24 chars, no slash/whitespace)")
     if token != token.strip():
         return "MAILBOX_TOKEN must not have leading or trailing whitespace"
+    # Compare-digest on strings requires ASCII. HTTP permits SP and HTAB
+    # inside a field value, but not other control characters.
+    if re.search(r"[^\t\x20-\x7e]", token):
+        return ("MAILBOX_TOKEN must be ASCII with no invalid HTTP header "
+                "characters")
     if token and len(token) < 24:
         return ("MAILBOX_TOKEN is too short for admin bearer access "
                 "(need >=24 chars)")

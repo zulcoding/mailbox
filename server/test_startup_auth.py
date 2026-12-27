@@ -64,10 +64,18 @@ for admin in (True, False):
     for secret in (TEMPLATE, "{" + S, S + "}"):
         e = err(admin_enabled=admin, secret=secret, has_principals=True)
         assert e and "MAILBOX_PATH_SECRET" in e and secret not in e
-padded_tokens = (" " * 24, " " + T, T + "\t")
-for token in padded_tokens:
+# Use embedded characters so length and edge-whitespace checks cannot mask them.
+invalid_tokens = (" " * 24, " " + T, T + "\t") + tuple(
+    T + c + "x" for c in ("\u00e9", "\r", "\n", "\x01", "\x7f"))
+# NUL is not representable in an environment variable; validator-only.
+for token in (*invalid_tokens, T + "\0x"):
     e = err(token=token, token_required=True)
     assert e and "MAILBOX_TOKEN" in e and token not in e and T not in e
+invalid_path_chars = (S + "\u00e9", S + "\x01", S + "\x7f")
+for admin in (True, False):
+    for secret in invalid_path_chars:
+        e = err(admin_enabled=admin, secret=secret, has_principals=True)
+        assert e and "MAILBOX_PATH_SECRET" in e and secret not in e and S not in e
 
 # Each check imports with its own startup environment and temp store.
 SERVER = str(Path(__file__).parent / "mailbox_mcp.py")
@@ -90,7 +98,7 @@ import httpx
 # FastMCP configures logging; httpx INFO includes the request URL.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-async def sse_status(app, headers):
+async def sse_status(app, path, headers):
     # Disconnect once the HTTP status has been sent; no infinite stream
     # buffering and no need to patch the handler or its auth guards.
     started = asyncio.Event()
@@ -108,7 +116,7 @@ async def sse_status(app, headers):
 
     await asyncio.wait_for(app({
         "type": "http", "method": "GET", "asgi": {"spec_version": "2.3"},
-        "path": f"/{mod.SECRET}/events/stream",
+        "path": path,
         "query_string": b"recipient=muse",
         "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
     }, receive, send), timeout=5)
@@ -130,9 +138,12 @@ async def check_routes():
                 assert r.status_code == expected, ("MCP", expected, r.status_code)
                 if expected == 200:
                     assert '"serverInfo"' in r.text
+                status = await sse_status(app, "/events/stream", auth)
+                assert status == expected, ("bearer SSE", expected, status)
                 if mod.SECRET:
-                    status = await sse_status(app, auth)
-                    assert status == expected, ("SSE", expected, status)
+                    status = await sse_status(
+                        app, f"/{mod.SECRET}/events/stream", auth)
+                    assert status == expected, ("path SSE", expected, status)
             if mod.SECRET:
                 # Satisfy the token gate so this actually tests routing.
                 headers = accept | {"Authorization": f"Bearer {mod.TOKEN}"}
@@ -171,12 +182,13 @@ def assert_rejected(extra, env_name, *credentials):
     assert all(c not in result.stdout + result.stderr for c in credentials)
 
 for admin in ("0", "1"):
-    assert_rejected({"MAILBOX_ADMIN_ENABLED": admin,
-                     "MAILBOX_PATH_SECRET": TEMPLATE,
-                     "MAILBOX_PRINCIPAL_SECRETS_JSON":
-                         os.environ["MAILBOX_PRINCIPAL_SECRETS_JSON"]},
-                    "MAILBOX_PATH_SECRET", TEMPLATE)
-for token in padded_tokens:
+    for secret in (TEMPLATE, *invalid_path_chars):
+        assert_rejected({"MAILBOX_ADMIN_ENABLED": admin,
+                         "MAILBOX_PATH_SECRET": secret,
+                         "MAILBOX_PRINCIPAL_SECRETS_JSON":
+                             os.environ["MAILBOX_PRINCIPAL_SECRETS_JSON"]},
+                        "MAILBOX_PATH_SECRET", secret, S)
+for token in invalid_tokens:
     assert_rejected({"MAILBOX_ADMIN_ENABLED": "1", "MAILBOX_TOKEN": token,
                      "MAILBOX_TOKEN_REQUIRED": "1"}, "MAILBOX_TOKEN", token, T)
 
