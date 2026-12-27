@@ -1,7 +1,7 @@
 """SSE event stream tests (2026-12-25): auth admin/principal own/other,
 ready+heartbeat, post delivers payload-fields-only, cap, slow-consumer
 drop, disconnect cleanup, webhook events regression."""
-import asyncio, importlib.util, json, os, tempfile
+import asyncio, importlib.util, json, logging, os, tempfile
 from pathlib import Path
 
 tmp = tempfile.mkdtemp(prefix="mbsse-")
@@ -10,6 +10,8 @@ store.write_text("[]")
 os.environ["MAILBOX_STORE"] = str(store)
 os.environ["MAILBOX_PATH_SECRET"] = "admin-secret-0123456789abcdef"
 os.environ["MAILBOX_ADMIN_ENABLED"] = "1"
+os.environ.pop("MAILBOX_TOKEN", None)
+os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
 os.environ["MAILBOX_SSE_HEARTBEAT_SECONDS"] = "0.2"
 os.environ["MAILBOX_PRINCIPAL_SECRETS_JSON"] = json.dumps({
     "muse": {"secret": "muse-secret-0123456789abcdef",
@@ -24,6 +26,7 @@ spec.loader.exec_module(mod)
 
 import httpx
 
+logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs carry fixtures
 APP = mod._EventsMiddleware(mod.mcp.streamable_http_app())
 ADMIN = "admin-secret-0123456789abcdef"
 MUSE = "muse-secret-0123456789abcdef"
@@ -50,7 +53,7 @@ async def main():
     # Real uvicorn: httpx ASGITransport buffers streaming responses.
     import threading, uvicorn
     config = uvicorn.Config(APP, host="127.0.0.1", port=18765,
-                            log_level="error")
+                            log_level="error", access_log=False)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -119,18 +122,15 @@ async def run_checks():
         # required-missing 401, correct X-API-Key 200, principal
         # bearer exempt even with TOKEN set.
         mod.TOKEN = "token-0123456789abcdef0123"
+        mod.TOKEN_REQUIRED = True
         try:
             r = await client.get(
                 f"/{ADMIN}/events/stream", params={"recipient": "muse"},
                 headers={"X-API-Key": "wrong-token-0123456789"})
             assert r.status_code == 401, r.status_code
-            os.environ["MAILBOX_TOKEN_REQUIRED"] = "1"
-            try:
-                r = await client.get(f"/{ADMIN}/events/stream",
-                                     params={"recipient": "muse"})
-                assert r.status_code == 401, r.status_code
-            finally:
-                os.environ.pop("MAILBOX_TOKEN_REQUIRED", None)
+            r = await client.get(f"/{ADMIN}/events/stream",
+                                 params={"recipient": "muse"})
+            assert r.status_code == 401, r.status_code
             async with client.stream(
                     "GET", f"/{ADMIN}/events/stream",
                     params={"recipient": "muse"},
@@ -145,6 +145,7 @@ async def run_checks():
                 await read_until(resp.aiter_lines(),
                                  '"recipient": "dot"')
         finally:
+            mod.TOKEN_REQUIRED = False
             mod.TOKEN = ""
         print("MAILBOX_TOKEN gate + principal exempt ok")
         # Neon P2 regression: abort before generator starts (send

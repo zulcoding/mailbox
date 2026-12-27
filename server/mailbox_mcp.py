@@ -176,6 +176,7 @@ PRINCIPALS_BY_NAME = {v["name"]: v for v in PRINCIPAL_PATHS.values()}
 # Legacy admin: explicit migration opt-in only. A missing roster must
 # never silently re-enable it (fail closed instead).
 ADMIN_ENABLED = _flag("MAILBOX_ADMIN_ENABLED")
+TOKEN_REQUIRED = _flag("MAILBOX_TOKEN_REQUIRED")
 if not PRINCIPAL_PATHS and not ADMIN_ENABLED:
     raise SystemExit(
         "mailbox: scoped principal roster absent; set "
@@ -196,12 +197,17 @@ def _validate_auth_config(*, admin_enabled: bool, secret: str,
     if token_required and not token:
         return ("MAILBOX_TOKEN_REQUIRED=1 but MAILBOX_TOKEN is unset; "
                 "the token gate would silently stay off")
+    # FastMCP installs MCP_PATH as a route even when admin is disabled.
+    if "{" in secret or "}" in secret:
+        return "MAILBOX_PATH_SECRET must not contain route-template braces"
     if not admin_enabled:
         return None
     if secret and (len(secret) < 24 or "/" in secret
                    or any(c.isspace() for c in secret)):
         return ("MAILBOX_PATH_SECRET is invalid for admin mode "
                 "(need >=24 chars, no slash/whitespace)")
+    if token != token.strip():
+        return "MAILBOX_TOKEN must not have leading or trailing whitespace"
     if token and len(token) < 24:
         return ("MAILBOX_TOKEN is too short for admin bearer access "
                 "(need >=24 chars)")
@@ -217,7 +223,7 @@ def _validate_auth_config(*, admin_enabled: bool, secret: str,
 
 _auth_config_error = _validate_auth_config(
     admin_enabled=ADMIN_ENABLED, secret=SECRET, token=TOKEN,
-    token_required=_flag("MAILBOX_TOKEN_REQUIRED"),
+    token_required=TOKEN_REQUIRED,
     has_principals=bool(PRINCIPAL_PATHS))
 if _auth_config_error:
     raise SystemExit(f"mailbox: invalid auth configuration: "
@@ -887,9 +893,8 @@ def _sse_authenticate(secret_part, recipient: str, headers: dict):
         return 403, None, None
     if TOKEN and principal is None:
         presented = bearer or headers.get("x-api-key", "")
-        required = os.environ.get("MAILBOX_TOKEN_REQUIRED") == "1"
         if (presented and not hmac.compare_digest(presented, TOKEN)) \
-                or (required and not presented):
+                or (TOKEN_REQUIRED and not presented):
             return 401, None, None
     mode = ("sse_secret_path_principal" if principal is not None
             else "sse_admin_path")
@@ -2375,9 +2380,8 @@ class _EventsMiddleware:
                 auth = headers.get("authorization", "")
                 presented = auth[7:] if auth.lower().startswith("bearer ") \
                     else headers.get("x-api-key", "")
-                required = os.environ.get("MAILBOX_TOKEN_REQUIRED") == "1"
                 if (presented and not hmac.compare_digest(presented, TOKEN)) \
-                        or (required and not presented):
+                        or (TOKEN_REQUIRED and not presented):
                     return await JSONResponse(
                         {"error": "unauthorized"}, status_code=401)(
                             scope, receive, send)
