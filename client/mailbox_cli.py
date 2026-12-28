@@ -53,8 +53,11 @@ def _merged_no_proxy(*values):
     for value in values:
         for entry in (value or "").split(","):
             entry = entry.strip()
-            if entry and entry.lower() not in seen:
-                seen.add(entry.lower())
+            # Dedupe like _proxy_for matches: case-insensitive and
+            # leading-dot-insensitive (.internal.example == INTERNAL.example).
+            key = entry.lower().lstrip(".")
+            if entry and key not in seen:
+                seen.add(key)
                 entries.append(entry)
     for entry in ("127.0.0.1", "localhost"):
         if entry not in seen:
