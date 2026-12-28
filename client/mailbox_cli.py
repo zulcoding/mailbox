@@ -42,7 +42,35 @@ import http.client, struct, subprocess, sys, tempfile, time
 import urllib.parse
 from pathlib import Path
 
-os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+def _merged_no_proxy(*values):
+    """Union operator no_proxy entries with loopback defaults.
+
+    Operator entries (either case of the variable) are preserved in
+    order; 127.0.0.1/localhost are appended only if missing, so local
+    daemon traffic stays direct without discarding operator config
+    (issue #27). An exact "*" wildcard is kept exactly "*": it already
+    bypasses every host, and appending loopback entries would break
+    exact-wildcard consumers (e.g. urllib proxy_bypass)."""
+    entries, seen = [], set()
+    for value in values:
+        for entry in (value or "").split(","):
+            entry = entry.strip()
+            # Dedupe like _proxy_for matches: case-insensitive and
+            # leading-dot-insensitive (.internal.example == INTERNAL.example).
+            key = entry.lower().lstrip(".")
+            if entry and key not in seen:
+                seen.add(key)
+                entries.append(entry)
+    if "*" in entries:
+        return "*"
+    for entry in ("127.0.0.1", "localhost"):
+        if entry not in seen:
+            entries.append(entry)
+    return ",".join(entries)
+
+
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = _merged_no_proxy(
+    os.environ.get("no_proxy"), os.environ.get("NO_PROXY"))
 # Bounded so a stalled MCP/network call cannot hang the 1-minute watcher
 # until its external SIGTERM (2026-12-18 17:05 hang). Env-tunable.
 MCP_TIMEOUT = float(os.environ.get("MAILBOX_CLI_TIMEOUT", "35"))
