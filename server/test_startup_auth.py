@@ -4,8 +4,18 @@ Synthetic credentials only. Unit-checks _validate_auth_config across
 the admin/roster/secret/token matrix, then checks startup rejection
 and runtime MCP/SSE auth in subprocesses with temp stores.
 """
-import importlib.util, json, os, subprocess, sys, tempfile
+import ast, importlib.util, json, os, subprocess, sys, tempfile
 from pathlib import Path
+
+# Scan only f-string expressions; ordinary slices elsewhere are fine.
+server_path = Path(__file__).with_name("mailbox_mcp.py")
+for field in ast.walk(ast.parse(server_path.read_text(encoding="utf-8"))):
+    if isinstance(field, ast.FormattedValue):
+        assert not any(isinstance(node, ast.Slice)
+                       and isinstance(node.lower, ast.UnaryOp)
+                       and isinstance(node.lower.op, ast.USub)
+                       for node in ast.walk(field.value)), (
+            f"mailbox_mcp.py:{field.value.lineno}: negative slice in f-string")
 
 tmp = tempfile.mkdtemp(prefix="mbstartup-")
 store = Path(tmp) / "mailbox.json"
