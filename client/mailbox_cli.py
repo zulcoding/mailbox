@@ -48,7 +48,9 @@ def _merged_no_proxy(*values):
     Operator entries (either case of the variable) are preserved in
     order; 127.0.0.1/localhost are appended only if missing, so local
     daemon traffic stays direct without discarding operator config
-    (issue #27)."""
+    (issue #27). An exact "*" wildcard is kept exactly "*": it already
+    bypasses every host, and appending loopback entries would break
+    exact-wildcard consumers (e.g. urllib proxy_bypass)."""
     entries, seen = [], set()
     for value in values:
         for entry in (value or "").split(","):
@@ -59,6 +61,8 @@ def _merged_no_proxy(*values):
             if entry and key not in seen:
                 seen.add(key)
                 entries.append(entry)
+    if "*" in entries:
+        return "*"
     for entry in ("127.0.0.1", "localhost"):
         if entry not in seen:
             entries.append(entry)

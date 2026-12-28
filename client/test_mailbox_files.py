@@ -282,8 +282,15 @@ class FileCliTest(unittest.TestCase):
             cli._merged_no_proxy(" .internal.example , localhost ",
                                  "INTERNAL.example,db.corp.example"),
             ".internal.example,localhost,db.corp.example,127.0.0.1")
-        self.assertEqual(cli._merged_no_proxy("*", ""),
-                         "*,127.0.0.1,localhost")
+        # Exact "*" wildcard must stay exactly "*": appending loopback
+        # entries breaks exact-wildcard consumers (urllib proxy_bypass).
+        self.assertEqual(cli._merged_no_proxy("*", ""), "*")
+        self.assertEqual(cli._merged_no_proxy(None, "*"), "*")
+        self.assertEqual(
+            cli._merged_no_proxy(" * ", "internal.example"), "*")
+        self.assertEqual(
+            cli._merged_no_proxy("internal.example,*", "db.corp.example"),
+            "*")
 
     def test_import_merges_operator_no_proxy(self):
         # Fresh module load with operator env pre-set: both variables
@@ -311,6 +318,26 @@ class FileCliTest(unittest.TestCase):
             self.assertEqual(
                 fresh._proxy_for("https", "mailbox.example").hostname,
                 "proxy.example")
+        finally:
+            self._restore_env(saved, keys)
+
+    def test_import_preserves_exact_no_proxy_wildcard(self):
+        # Regression (Neon final #39): operator NO_PROXY="*" must survive
+        # import exactly "*", not mutated to "*,127.0.0.1,localhost", and
+        # every host must bypass the proxy.
+        saved, keys = self._proxy_env(
+            https_proxy="http://proxy.example:3128",
+            NO_PROXY="*")
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "mailbox_cli_no_proxy_wildcard",
+                Path(__file__).parent / "mailbox_cli.py")
+            fresh = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fresh)
+            self.assertEqual(os.environ["no_proxy"], "*")
+            self.assertEqual(os.environ["NO_PROXY"], "*")
+            self.assertIsNone(fresh._proxy_for("https", "mailbox.example"))
+            self.assertIsNone(fresh._proxy_for("https", "localhost"))
         finally:
             self._restore_env(saved, keys)
 
