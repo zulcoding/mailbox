@@ -1250,9 +1250,8 @@ async def slack_setup(request: Request):
         fh.write(url + "\n")
     os.chmod(SLACK_WEBHOOK_FILE, 0o600)
     SLACK_SETUP_DONE.write_text(datetime.now(timezone.utc).isoformat())
-    print(f"slack bridge: webhook configured (ends ...{url[-4:]})", flush=True)
-    return PlainTextResponse(
-        f"saved (ends ...{url[-4:]}). Setup page now disabled.")
+    print("slack bridge: webhook configured", flush=True)
+    return PlainTextResponse("saved. Setup page now disabled.")
 
 @mcp.custom_route("/slack-token-setup/{token}", methods=["GET", "POST"])
 async def slack_token_setup(request: Request):
@@ -1292,10 +1291,8 @@ async def slack_token_setup(request: Request):
     os.chmod(SLACK_TOKEN_ENV_FILE, 0o600)
     SLACK_TOKEN_SETUP_DONE.write_text(
         datetime.now(timezone.utc).isoformat())
-    print(f"slack bridge: bot token configured "
-          f"(ends ...{bot_token[-4:]})", flush=True)
-    return PlainTextResponse(
-        f"saved (ends ...{bot_token[-4:]}). Setup page now disabled.")
+    print("slack bridge: bot token configured", flush=True)
+    return PlainTextResponse("saved. Setup page now disabled.")
 
 @mcp.custom_route("/slack-user-token-setup/{token}", methods=["GET", "POST"])
 async def slack_user_token_setup(request: Request):
@@ -1335,10 +1332,8 @@ async def slack_user_token_setup(request: Request):
     os.chmod(SLACK_TOKEN_ENV_FILE, 0o600)
     SLACK_USER_TOKEN_SETUP_DONE.write_text(
         datetime.now(timezone.utc).isoformat())
-    print(f"slack bridge: user token configured "
-          f"(ends ...{user_token[-4:]})", flush=True)
-    return PlainTextResponse(
-        f"saved (ends ...{user_token[-4:]}). Setup page now disabled.")
+    print("slack bridge: user token configured", flush=True)
+    return PlainTextResponse("saved. Setup page now disabled.")
 
 @mcp.custom_route("/slack-dot-token-setup/{token}", methods=["GET", "POST"])
 async def slack_dot_token_setup(request: Request):
@@ -1375,10 +1370,8 @@ async def slack_dot_token_setup(request: Request):
     os.chmod(SLACK_TOKEN_ENV_FILE, 0o600)
     SLACK_DOT_TOKEN_SETUP_DONE.write_text(
         datetime.now(timezone.utc).isoformat())
-    print(f"slack bridge: dot bot token configured "
-          f"(ends ...{dot_token[-4:]})", flush=True)
-    return PlainTextResponse(
-        f"saved (ends ...{dot_token[-4:]}). Setup page now disabled.")
+    print("slack bridge: dot bot token configured", flush=True)
+    return PlainTextResponse("saved. Setup page now disabled.")
 
 @mcp.tool()
 def auth_usage_inventory() -> str:
