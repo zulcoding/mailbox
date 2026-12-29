@@ -5,7 +5,9 @@ Muse uses the same MCP endpoint as a client. Access control: unguessable
 secret path prefix (MAILBOX_PATH_SECRET) + optional bearer token
 (MAILBOX_TOKEN, checked if the client sends Authorization/X-API-Key;
 Gemini's dialog auth support is being verified, so the secret path is
-the primary gate). Store is a JSON file on a Docker volume.
+the primary gate). Store is SQLite (WAL) on a Docker volume; the
+legacy JSON file is only a one-time migration source / rollback
+backup, never the live store (see the SQLite store note below).
 """
 import asyncio, base64, contextvars, fcntl, hashlib, hmac, ipaddress, json, os, re, secrets
 import sqlite3, shutil
@@ -268,8 +270,14 @@ mcp = FastMCP(
 # SQLite WAL + indexed queries: post/ack touch one row, list_inbox is
 # an indexed recipient query, health count is cached. The JSON file is
 # migrated once (count-verified, original kept as rollback backup) and
-# never written again. One replica only; a process lock + BEGIN
-# IMMEDIATE serialize writers, WAL lets readers proceed.
+# never written again. One replica only; the in-process _db_lock
+# (threading.RLock) serializes access to the single shared
+# connection, and writes run in sqlite3 implicit transactions
+# (default isolation_level: BEGIN before DML, commit/rollback via
+# `with conn:` / conn.commit()) -- there is no explicit
+# BEGIN IMMEDIATE. WAL would let separate-connection readers
+# proceed alongside a writer, but in-process reads still wait
+# for _db_lock.
 DB_PATH = Path(os.environ.get("MAILBOX_STORE_DB",
                               str(STORE.with_suffix(".db"))))
 ARCHIVE_DAYS = int(os.environ.get("MAILBOX_ARCHIVE_DAYS", "30"))
