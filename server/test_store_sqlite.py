@@ -91,6 +91,28 @@ cs = json.loads(mod.command_status("cmd-1"))
 assert cs["status"] == "stored", cs
 print("ack/batch/status/command ok")
 
+# issue #28: batch limit is explicit, never silent partial ack.
+as_principal("dot")
+_big_target = json.loads(mod.post_message("dot", "muse", "big", "b"))
+assert _big_target["status"] == "posted", _big_target
+as_principal("muse")
+_over = json.loads(mod.ack_messages(
+    [_big_target["id"]] + [f"missing{i:04d}" for i in range(500)]))
+assert _over == {"status": "error", "code": 400,
+                 "error": "batch_too_large", "limit": 500,
+                 "received": 501}, _over
+# rejected whole: the real first id was NOT acked as a side effect
+assert not json.loads(mod.get_message(_big_target["id"])).get("read")
+_at_limit = json.loads(mod.ack_messages(
+    [f"missing{i:04d}" for i in range(500)]))
+assert len(_at_limit) == 500, len(_at_limit)
+assert all(b["status"] == "not_found" for b in _at_limit)
+# direct-call guard only; over MCP schema validation rejects non-list first
+assert json.loads(mod.ack_messages("not-a-list"))["code"] == 400
+assert json.loads(mod.ack_messages(None)) == []
+assert json.loads(mod.ack_messages([])) == []
+print("batch ack limit contract ok (#28)")
+
 # JSON file untouched since migration (no rewrite per post/ack)
 assert json.loads(store.read_text())[1]["read"] is False
 print("json store not rewritten ok")

@@ -1823,12 +1823,34 @@ def ack_message(message_id: str) -> str:
     nonexistent ids return the same not_found, no body leak."""
     return _ack_many([message_id], include_message=True)[0]
 
+ACK_BATCH_LIMIT = 500
+
 @mcp.tool()
-def ack_messages(message_ids: list) -> str:
+def ack_messages(message_ids: list | None = None) -> str:
     """Batch ack: mark many messages addressed to you as read in one
     transaction. Returns a JSON list of per-id results (no bodies:
-    payload safety; use ack_message/get_message per id for a body)."""
-    ids = [str(i) for i in (message_ids or [])][:500]
+    payload safety; use ack_message/get_message per id for a body).
+
+    Limit contract (issue #28): at most ACK_BATCH_LIMIT (500) ids per
+    call. A larger batch is rejected whole with
+    {"status": "error", "code": 400, "error": "batch_too_large",
+    "limit": 500, "received": N} and NO id is acked -- never a silent
+    partial ack of only the first 500. Callers chunk larger sets.
+    None/omitted means an empty batch. Over MCP, FastMCP coerces a
+    JSON-encoded string (e.g. '["id1"]' or 'null', pre-existing
+    behavior) before validation; other non-list arguments are
+    rejected by schema validation with a tool error and never reach
+    this handler. The isinstance guard below is defense-in-depth for
+    direct in-process callers only."""
+    if message_ids is not None and not isinstance(message_ids, (list, tuple)):
+        return json.dumps({"status": "error", "code": 400,
+                           "error": "message_ids_must_be_a_list"})
+    ids = [str(i) for i in (message_ids or [])]
+    if len(ids) > ACK_BATCH_LIMIT:
+        return json.dumps({"status": "error", "code": 400,
+                           "error": "batch_too_large",
+                           "limit": ACK_BATCH_LIMIT,
+                           "received": len(ids)})
     return json.dumps([json.loads(r) for r in _ack_many(ids)], indent=2)
 
 def _ack_many(message_ids, *, include_message=False):
