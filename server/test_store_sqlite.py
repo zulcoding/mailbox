@@ -276,5 +276,7 @@ assert "SQLite (WAL)" in mod.__doc__, mod.__doc__
 assert "Store is a JSON file" not in _src
 assert "BEGIN\n# IMMEDIATE" not in _src
 assert "BEGIN IMMEDIATE serialize" not in _src
+# Only the negated mention may remain; any new claim breaks this.
+assert _src.count("BEGIN IMMEDIATE") == 1, _src.count("BEGIN IMMEDIATE")
 print("storage docs match implementation ok (issue #29)")
 print("R12 ALL PASS")
