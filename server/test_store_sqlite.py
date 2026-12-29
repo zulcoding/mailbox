@@ -268,4 +268,13 @@ assert json.loads(mod.set_message_status(
 assert json.loads(mod.list_inbox("muse", unread_only=False,
                                  sender="muse", limit=50)) is not None
 print("scoped ack uniform not_found contract ok")
+# Storage docs must match the implementation (issue #29): the module
+# docstring says SQLite WAL (not a live JSON file store), and no comment
+# claims an explicit BEGIN IMMEDIATE the code does not issue.
+_src = (Path(__file__).parent / "mailbox_mcp.py").read_text()
+assert "SQLite (WAL)" in mod.__doc__, mod.__doc__
+assert "Store is a JSON file" not in _src
+assert "BEGIN\n# IMMEDIATE" not in _src
+assert "BEGIN IMMEDIATE serialize" not in _src
+print("storage docs match implementation ok (issue #29)")
 print("R12 ALL PASS")
