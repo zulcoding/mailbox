@@ -1836,9 +1836,11 @@ def ack_messages(message_ids: list | None = None) -> str:
     {"status": "error", "code": 400, "error": "batch_too_large",
     "limit": 500, "received": N} and NO id is acked -- never a silent
     partial ack of only the first 500. Callers chunk larger sets.
-    None/omitted means an empty batch. A non-list argument never
-    reaches this handler over MCP (schema validation rejects it with
-    a tool error); the isinstance guard below is defense-in-depth for
+    None/omitted means an empty batch. Over MCP, FastMCP coerces a
+    JSON-encoded string (e.g. '["id1"]' or 'null', pre-existing
+    behavior) before validation; other non-list arguments are
+    rejected by schema validation with a tool error and never reach
+    this handler. The isinstance guard below is defense-in-depth for
     direct in-process callers only."""
     if message_ids is not None and not isinstance(message_ids, (list, tuple)):
         return json.dumps({"status": "error", "code": 400,
