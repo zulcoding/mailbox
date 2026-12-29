@@ -275,7 +275,9 @@ mcp = FastMCP(
 # connection, and writes run in sqlite3 implicit transactions
 # (default isolation_level: BEGIN before DML, commit/rollback via
 # `with conn:` / conn.commit()) -- there is no explicit
-# BEGIN IMMEDIATE. WAL lets readers proceed alongside the writer.
+# BEGIN IMMEDIATE. WAL would let separate-connection readers
+# proceed alongside a writer, but in-process reads still wait
+# for _db_lock.
 DB_PATH = Path(os.environ.get("MAILBOX_STORE_DB",
                               str(STORE.with_suffix(".db"))))
 ARCHIVE_DAYS = int(os.environ.get("MAILBOX_ARCHIVE_DAYS", "30"))
