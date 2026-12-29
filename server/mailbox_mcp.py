@@ -1826,7 +1826,7 @@ def ack_message(message_id: str) -> str:
 ACK_BATCH_LIMIT = 500
 
 @mcp.tool()
-def ack_messages(message_ids: list) -> str:
+def ack_messages(message_ids: list | None = None) -> str:
     """Batch ack: mark many messages addressed to you as read in one
     transaction. Returns a JSON list of per-id results (no bodies:
     payload safety; use ack_message/get_message per id for a body).
@@ -1835,7 +1835,11 @@ def ack_messages(message_ids: list) -> str:
     call. A larger batch is rejected whole with
     {"status": "error", "code": 400, "error": "batch_too_large",
     "limit": 500, "received": N} and NO id is acked -- never a silent
-    partial ack of only the first 500. Callers chunk larger sets."""
+    partial ack of only the first 500. Callers chunk larger sets.
+    None/omitted means an empty batch. A non-list argument never
+    reaches this handler over MCP (schema validation rejects it with
+    a tool error); the isinstance guard below is defense-in-depth for
+    direct in-process callers only."""
     if message_ids is not None and not isinstance(message_ids, (list, tuple)):
         return json.dumps({"status": "error", "code": 400,
                            "error": "message_ids_must_be_a_list"})
