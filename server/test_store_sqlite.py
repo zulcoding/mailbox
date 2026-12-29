@@ -107,7 +107,9 @@ _at_limit = json.loads(mod.ack_messages(
     [f"missing{i:04d}" for i in range(500)]))
 assert len(_at_limit) == 500, len(_at_limit)
 assert all(b["status"] == "not_found" for b in _at_limit)
+# direct-call guard only; over MCP schema validation rejects non-list first
 assert json.loads(mod.ack_messages("not-a-list"))["code"] == 400
+assert json.loads(mod.ack_messages(None)) == []
 assert json.loads(mod.ack_messages([])) == []
 print("batch ack limit contract ok (#28)")
 
