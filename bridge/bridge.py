@@ -298,7 +298,7 @@ class McpMailboxBackend:
                 return res.content[0].text
 
     def _call(self, tool: str, args: dict) -> str:
-        attempts = 2 if tool in ("ping", "list_inbox") else 1
+        attempts = 2 if tool in ("ping", "list_inbox", "whoami") else 1
         last = None
         for attempt in range(attempts):
             try:
@@ -334,6 +334,32 @@ class McpMailboxBackend:
     def ack(self, message_id: str) -> dict:
         out = self._call("ack_message", {"message_id": message_id})
         return json.loads(out)
+
+    def verify_identity(self) -> None:
+        """Fail closed unless the upstream credential is exactly the
+        scoped muse principal (issue #14, using server whoami #12).
+
+        A legacy-admin or foreign-principal secret would silently drop
+        the upstream ack-ownership restriction this bridge relies on,
+        so any mismatch, malformed assertion, or unverifiable upstream
+        refuses startup. The assertion carries no secret; error text
+        never echoes upstream payloads or the secret-bearing URL.
+        """
+        try:
+            data = json.loads(self._call("whoami", {}))
+        except Exception:
+            raise SystemExit(
+                "could not verify upstream mailbox identity via whoami; "
+                "refusing to start") from None
+        principal = data.get("principal") if isinstance(data, dict) else None
+        if (not isinstance(data, dict)
+                or data.get("auth_mode") != "principal"
+                or not isinstance(principal, str)
+                or principal.strip().lower() != SENDER
+                or not isinstance(data.get("send_to"), list)):
+            raise SystemExit(
+                "upstream mailbox credential is not the scoped muse "
+                "principal (admin or foreign identity); refusing to start")
 
 
 class Journal:
@@ -875,8 +901,9 @@ class Bridge:
         (ack only own recipient); forbidden maps to not_found so ids of
         other inboxes are not oracle-able. No local inbox-membership
         gate: an ackable message older than the newest-300 page must
-        not 404. Deploy prerequisite: scoped muse credential, never
-        legacy admin (see RUNBOOK).
+        not 404. The scoped muse credential behind that guarantee is
+        verified at startup via whoami (verify_identity, issue #14);
+        legacy admin refuses to start (see RUNBOOK).
         """
         with self._locked(f"ack:{message_id}"):
             if self.journal.is_acked(message_id):
@@ -1302,6 +1329,7 @@ def serve(config: Config, backend, host: str, port: int) -> BridgeHTTPServer:
 def main() -> None:
     config = Config.from_env()
     backend = McpMailboxBackend()
+    backend.verify_identity()
     host = os.environ.get("MAILBOX_BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("MAILBOX_BRIDGE_PORT", "8790"))
     server = serve(config, backend, host, port)

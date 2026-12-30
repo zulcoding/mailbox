@@ -931,5 +931,78 @@ class ConfigTest(unittest.TestCase):
                 "x" * 32)
 
 
+
+class BridgeIdentityTest(unittest.TestCase):
+    """Issue #14: startup must prove the upstream credential is the
+    scoped muse principal (server whoami, issue #12), fail closed."""
+
+    def _backend(self, payload=None, exc=None):
+        backend = bridge_mod.McpMailboxBackend.__new__(
+            bridge_mod.McpMailboxBackend)
+        seen = []
+        def fake_call(tool, args):
+            seen.append((tool, args))
+            if exc is not None:
+                raise exc
+            return payload if isinstance(payload, str) else json.dumps(payload)
+        backend._call = fake_call
+        return backend, seen
+
+    def test_scoped_muse_identity_accepted(self):
+        backend, seen = self._backend(
+            {"principal": "muse", "auth_mode": "principal",
+             "send_to": ["dot"], "act_as": []})
+        backend.verify_identity()  # must not raise
+        self.assertEqual(seen, [("whoami", {})])
+
+    def test_admin_identity_refused(self):
+        backend, _ = self._backend(
+            {"principal": None, "auth_mode": "admin",
+             "send_to": None, "act_as": None})
+        with self.assertRaises(SystemExit):
+            backend.verify_identity()
+
+    def test_foreign_principal_refused(self):
+        for principal in ("dot", "rizky", "", None, 7):
+            backend, _ = self._backend(
+                {"principal": principal, "auth_mode": "principal",
+                 "send_to": ["dot"], "act_as": []})
+            with self.assertRaises(SystemExit, msg=repr(principal)):
+                backend.verify_identity()
+
+    def test_malformed_assertion_refused(self):
+        for payload in ("not json", "[]", "{}", json.dumps(
+                {"principal": "muse", "auth_mode": "principal"})):
+            backend, _ = self._backend(payload)
+            with self.assertRaises(SystemExit, msg=payload):
+                backend.verify_identity()
+
+    def test_unverifiable_upstream_refused_without_leak(self):
+        backend, _ = self._backend(exc=RuntimeError("boom /secretpath/mcp"))
+        with self.assertRaises(SystemExit) as ctx:
+            backend.verify_identity()
+        self.assertNotIn("secretpath", str(ctx.exception))
+
+    def test_main_verifies_identity_before_serving(self):
+        calls = []
+        class FakeBackend:
+            def verify_identity(self):
+                calls.append("verify")
+                raise SystemExit("refused")
+        orig = (bridge_mod.Config, bridge_mod.McpMailboxBackend,
+                bridge_mod.serve)
+        bridge_mod.Config = type("C", (), {
+            "from_env": staticmethod(lambda: object())})
+        bridge_mod.McpMailboxBackend = FakeBackend
+        bridge_mod.serve = lambda *a: calls.append("serve")
+        try:
+            with self.assertRaises(SystemExit):
+                bridge_mod.main()
+        finally:
+            (bridge_mod.Config, bridge_mod.McpMailboxBackend,
+             bridge_mod.serve) = orig
+        self.assertEqual(calls, ["verify"])
+
+
 if __name__ == "__main__":
     unittest.main()
