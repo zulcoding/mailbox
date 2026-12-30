@@ -31,6 +31,20 @@ principal (never any secret). Rollback is the same restart with
 MAILBOX_MCP_PRINCIPAL unset.
 SSE secret env override for machines without SSH: MAILBOX_SSE_SECRET
 or MAILBOX_PRINCIPAL_SECRET.
+Declared identity is never trusted (issue #12): every new MCP session
+(daemon and direct) must first pass the server-derived whoami
+assertion -- exact auth_mode + principal match against the configured
+identity, well-formed scope -- before any tool dispatch. A stale env
+override belonging to another principal, an admin credential where a
+principal is configured (or vice versa), a malformed assertion, or a
+server too old to answer whoami is terminal: no retry, no fallback.
+Rollout order: deploy the server (whoami) before this client, then
+daemon-restart: the client<->daemon identity protocol is versioned
+(IDENTITY_PROTOCOL) and a pre-fix daemon is refused fail-closed at
+status and at dispatch, never silently reused. Scope: the server ACL
+is the authority for send_to/act_as unless the operator pins expected
+scope with MAILBOX_EXPECTED_SEND_TO / MAILBOX_EXPECTED_ACT_AS
+(comma-separated), in which case exact set equality is required.
 CLI<->daemon is a Unix socket in a private runtime dir (no TCP).
 Rollback / bypass: --direct flag or MAILBOX_CLI_DIRECT=1 restores the
 old per-invocation SSH + initialize behaviour. Secrets are never
@@ -278,6 +292,34 @@ def mcp_principal_mode() -> bool:
         in ("1", "true", "yes")
 
 
+# Client<->daemon authenticated-identity protocol version (Dot PR46
+# P1): bumped when dispatch started requiring the server whoami
+# assertion. A daemon not reporting exactly this version predates
+# mandatory assertion and is refused, however well its declared
+# mode/principal/origin match.
+IDENTITY_PROTOCOL = 2
+
+
+def _pinned_scope():
+    """Operator-pinned expected scope, or None (Dot PR46 P2).
+
+    MAILBOX_EXPECTED_SEND_TO / MAILBOX_EXPECTED_ACT_AS, comma-
+    separated names. Unset = server ACL is sole scope authority
+    (assertion shape-checked only). Set (even empty) = exact set
+    equality required. Part of the bound daemon identity: changing
+    it requires daemon-restart, exactly like mode/principal/origin.
+    Never inferred from a client request."""
+    pinned = {}
+    for field, env in (("send_to", "MAILBOX_EXPECTED_SEND_TO"),
+                       ("act_as", "MAILBOX_EXPECTED_ACT_AS")):
+        raw = os.environ.get(env)
+        if raw is not None:
+            pinned[field] = sorted({v.strip().lower()
+                                    for v in raw.split(",")
+                                    if v.strip()})
+    return pinned or None
+
+
 def daemon_identity(principal=None, recipient=None):
     """Auth identity a daemon must have to serve this CLI process.
 
@@ -288,7 +330,9 @@ def daemon_identity(principal=None, recipient=None):
     # Origin is part of identity: a warm daemon bound to another
     # mailbox origin must never serve this CLI (issue #13).
     return {"auth_mode": "principal" if mode else "legacy",
-            "principal": ident, "origin": _mailbox_base()}
+            "principal": ident, "origin": _mailbox_base(),
+            "identity_protocol": IDENTITY_PROTOCOL,
+            "expected_scope": _pinned_scope()}
 
 
 def mcp_endpoint(secret_provider=fetch_secret,
@@ -345,6 +389,8 @@ async def _call_once(tool, args):
     url, headers = mcp_endpoint()
     async with _mcp_session(url, headers=headers) as s:
         await s.initialize()
+        await _verify_session_identity(s, daemon_identity(),
+                                       timeout=MCP_TIMEOUT)
         res = await s.call_tool(tool, args)
         return _result_text(res)
 
@@ -357,6 +403,8 @@ async def call(tool, args):
     for attempt in range(attempts):
         try:
             return await asyncio.wait_for(_call_once(tool, args), MCP_TIMEOUT)
+        except IdentityAssertionError:
+            raise  # terminal: mismatch never retries (issue #12)
         except Exception as exc:  # timeout / transport stall
             last = exc
             if attempt + 1 < attempts:
@@ -372,6 +420,8 @@ async def list_with_read_count(recipient):
     url, headers = mcp_endpoint()
     async with _mcp_session(url, headers=headers) as s:
         await s.initialize()
+        await _verify_session_identity(s, daemon_identity(),
+                                       timeout=LIST_TIMEOUT)
         res = await s.call_tool("list_inbox",
               {"recipient": recipient, "unread_only": True,
                "include_body": False, "limit": 1000,
@@ -392,6 +442,8 @@ async def list_retry(recipient):
         try:
             return await asyncio.wait_for(
                 list_with_read_count(recipient), LIST_TIMEOUT)
+        except IdentityAssertionError:
+            raise  # terminal: mismatch never retries (issue #12)
         except Exception as exc:
             last = exc
             if attempt == 0:
@@ -447,7 +499,9 @@ def _check_daemon_identity(status, expected=None):
     expected = expected or daemon_identity()
     actual = {"auth_mode": status.get("auth_mode"),
               "principal": status.get("principal"),
-              "origin": status.get("origin")}
+              "origin": status.get("origin"),
+              "identity_protocol": status.get("identity_protocol"),
+              "expected_scope": status.get("expected_scope")}
     if actual != expected:
         raise DaemonIdentityMismatch(
             f"daemon auth identity mismatch: running daemon "
@@ -456,11 +510,78 @@ def _check_daemon_identity(status, expected=None):
             f"auth_mode={expected['auth_mode']!r} "
             f"principal={expected['principal']!r} "
             f"origin={expected.get('origin')!r} "
-            f"(daemon origin={actual['origin']!r}); refusing to "
-            f"dispatch (no fallback) -- run daemon-restart with "
-            f"matching MAILBOX_MCP_PRINCIPAL/MAILBOX_RECIPIENT/"
-            f"MAILBOX_BASE_URL")
+            f"(daemon origin={actual['origin']!r}, daemon "
+            f"identity_protocol={actual['identity_protocol']!r}, "
+            f"required {expected.get('identity_protocol')!r}); "
+            f"refusing to dispatch (no fallback) -- run "
+            f"daemon-restart with matching MAILBOX_MCP_PRINCIPAL/"
+            f"MAILBOX_RECIPIENT/MAILBOX_BASE_URL (a pre-fix daemon "
+            f"must be restarted after upgrade, never reused)")
     return status
+
+
+class IdentityAssertionError(RuntimeError):
+    """Server-derived authenticated identity != configured identity
+    (or assertion unavailable/malformed). Terminal: never retried,
+    never a direct/admin fallback (issue #12)."""
+
+
+async def _verify_session_identity(session, expected, timeout=None):
+    """Exact-match the server's whoami assertion before dispatch.
+
+    expected is daemon_identity()-shaped ({auth_mode, principal});
+    legacy maps to server auth_mode "admin" with principal None.
+    Returns the assertion dict. Raises IdentityAssertionError on any
+    mismatch, malformed scope, tool error, or transport failure --
+    identity that cannot be established is never dispatched under."""
+    want_mode = "principal" if expected["auth_mode"] == "principal" \
+        else "admin"
+    want_principal = expected["principal"]
+    try:
+        coro = session.call_tool("whoami", {})
+        res = await (asyncio.wait_for(coro, timeout)
+                     if timeout else coro)
+        assertion = json.loads(_result_text(res))
+    except IdentityAssertionError:
+        raise
+    except Exception as exc:
+        raise IdentityAssertionError(
+            "authenticated identity assertion unavailable "
+            f"({type(exc).__name__}: {_sanitize(exc)}); refusing to "
+            "dispatch (no fallback) -- deploy a server with whoami "
+            "first, or fix the credential/identity configuration"
+        ) from None
+    def _scope_ok(value, *, admin):
+        if admin:
+            return value is None
+        return (isinstance(value, list)
+                and all(isinstance(v, str) and v for v in value))
+    ok = (isinstance(assertion, dict)
+          and assertion.get("auth_mode") == want_mode
+          and assertion.get("principal") == want_principal
+          and _scope_ok(assertion.get("send_to"),
+                        admin=want_mode == "admin")
+          and _scope_ok(assertion.get("act_as"),
+                        admin=want_mode == "admin"))
+    pinned = expected.get("expected_scope")
+    if ok and pinned:
+        for field, want in pinned.items():
+            actual_scope = assertion.get(field)
+            if (not isinstance(actual_scope, list)
+                    or {v.strip().lower() for v in actual_scope}
+                    != set(want)):
+                ok = False
+    if not ok:
+        actual = assertion if isinstance(assertion, dict) else {}
+        raise IdentityAssertionError(
+            "authenticated identity mismatch: server authenticated "
+            f"auth_mode={actual.get('auth_mode')!r} "
+            f"principal={actual.get('principal')!r}, configured "
+            f"auth_mode={want_mode!r} principal={want_principal!r}; "
+            "refusing to dispatch (no fallback) -- the credential "
+            "belongs to another principal or mode (stale env "
+            "override?)")
+    return assertion
 
 
 class DaemonUnknownOutcome(Exception):
@@ -469,11 +590,15 @@ class DaemonUnknownOutcome(Exception):
 
 class DaemonCallError(Exception):
     def __init__(self, message, unknown_outcome=False,
-                 session_terminated=False, tool_error=False):
+                 session_terminated=False, tool_error=False,
+                 identity_mismatch=False):
         super().__init__(message)
         self.unknown_outcome = unknown_outcome
         self.session_terminated = session_terminated
         self.tool_error = tool_error
+        # Authenticated-identity assertion failed before dispatch:
+        # known non-execution, terminal, never retried (issue #12).
+        self.identity_mismatch = identity_mismatch
 
 
 class ToolError(RuntimeError):
@@ -713,7 +838,8 @@ class SseWakeSubscriber:
                  base_url=None,
                  transport=None, sleep=None, log_fn=None,
                  backoff_base=1.0, backoff_cap=60.0,
-                 not_found_delay=120.0, path_compat=None):
+                 not_found_delay=120.0, path_compat=None,
+                 on_auth_failed=None):
         self._secret_provider = secret_provider  # async () -> secret
         self._dir = Path(runtime_dir)
         # Principal secret subscribes only its own recipient; allow
@@ -738,6 +864,10 @@ class SseWakeSubscriber:
         self.last_event_at = None
         self.last_connected_at = None
         self.auth_failed = None  # terminal HTTP 401/403 status, if any
+        # Definitive auth rejection hook (Dot PR46 P2): in principal
+        # mode SSE and MCP share one credential, so the daemon
+        # invalidates its MCP session/assertion on this signal.
+        self._on_auth_failed = on_auth_failed
         self._catchup_pending = False
         self.reconnects = 0
         self.events_seen = 0
@@ -929,6 +1059,9 @@ class SseWakeSubscriber:
                             # a fixed secret; polling continues.
                             self.connected = False
                             self.auth_failed = status
+                            if self._on_auth_failed is not None:
+                                with contextlib.suppress(Exception):
+                                    self._on_auth_failed(status)
                             self._log(
                                 f"sse auth failed HTTP {status}; not "
                                 "retrying (principal secret/recipient "
@@ -1032,6 +1165,16 @@ class DaemonCore:
         self.started_at = time.time()
         self._session = None
         self._stack = None
+        self._verified_identity = None  # server whoami assertion
+        # Set synchronously on SSE auth rejection (principal mode):
+        # the existing session/assertion is unusable from this
+        # instant, before async cleanup runs (Dot PR46 R2 P2).
+        self._identity_invalidated = False
+        # Bumped on every invalidation; a dispatch captures it at
+        # entry and must still match after session setup, so an
+        # invalidation landing mid-initialize also blocks dispatch
+        # (Dot PR46 R3 P2: guard covers setup -> dispatch).
+        self._identity_generation = 0
         self._lock = asyncio.Lock()
         self._secret_lock = asyncio.Lock()
         self._last_ok = 0.0
@@ -1081,7 +1224,14 @@ class DaemonCore:
                 stack.enter_async_context(factory_ctx),
                 self._call_timeout)
             await asyncio.wait_for(session.initialize(), self._call_timeout)
+            # Server-derived identity must exact-match the identity
+            # bound at start before ANY dispatch on this session
+            # (issue #12): a stale override for another principal
+            # dies here, not after a get/ack under the wrong inbox.
+            self._verified_identity = await _verify_session_identity(
+                session, self._identity, timeout=self._call_timeout)
         except Exception:
+            self._verified_identity = None
             await stack.aclose()
             raise
         self._stack, self._session = stack, session
@@ -1092,6 +1242,7 @@ class DaemonCore:
 
     async def close_session(self):
         self._session = None
+        self._verified_identity = None
         if self._stack is not None:
             stack, self._stack = self._stack, None
             with contextlib.suppress(Exception):
@@ -1102,12 +1253,32 @@ class DaemonCore:
 
     async def _call_raw(self, tool, args):
         """Caller holds the lock. Raises DaemonCallError with sent flag."""
+        def _invalidated():
+            return DaemonCallError(
+                "authenticated identity invalidated by SSE auth "
+                "rejection on the shared principal credential; "
+                "refusing to dispatch until cleanup + re-"
+                "verification complete (no fallback)",
+                unknown_outcome=False, identity_mismatch=True)
+        if self._identity_invalidated:
+            # Cleanup pending: rejected assertion must not dispatch.
+            raise _invalidated()
+        generation = self._identity_generation
         try:
             session = await self.ensure_session()
+        except IdentityAssertionError as exc:
+            raise DaemonCallError(
+                _sanitize(exc, self._session_secret or self._secret),
+                unknown_outcome=False, identity_mismatch=True)
         except Exception as exc:
             raise DaemonCallError(
                 f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False)
+        if (self._identity_invalidated
+                or generation != self._identity_generation):
+            # Invalidation landed during session setup/verification:
+            # this operation has not dispatched yet and must not.
+            raise _invalidated()
         try:
             res = await asyncio.wait_for(
                 session.call_tool(tool, args), self._timeout_for(tool))
@@ -1160,6 +1331,7 @@ class DaemonCore:
                     # Never replay a write: no error signal (404
                     # included) proves it did not commit.
                     retryable = (not exc.tool_error
+                                 and not exc.identity_mismatch
                                  and tool in READ_TOOLS)
                     if retryable and attempt + 1 < attempts:
                         self.reconnects += 1
@@ -1184,12 +1356,36 @@ class DaemonCore:
                         total = len(json.loads(out2))
                     self._log("call tool=list_read_count ok")
                     return out, total
-                except DaemonCallError:
+                except DaemonCallError as exc:
                     await self.close_session()
-                    if attempt == 0:
+                    if attempt == 0 and not exc.identity_mismatch:
                         self.reconnects += 1
                         continue
                     raise
+
+    def _sse_auth_failed(self, status):
+        """SSE definitive auth rejection (Dot PR46 P2). Principal
+        mode shares one credential between SSE and MCP: invalidate
+        the MCP session + verified assertion and drop the cached
+        secret, so the next dispatch re-fetches, re-initializes and
+        re-verifies whoami before sending anything. Legacy admin MCP
+        uses a different credential from SSE: leave it alone."""
+        if not self._mcp_principal:
+            return
+        self._identity_invalidated = True  # immediate, pre-cleanup
+        self._identity_generation += 1
+        async def _invalidate():
+            async with self._lock:
+                await self.close_session()
+                async with self._sse_secret_lock:
+                    self._sse_secrets.pop(
+                        self._identity["principal"], None)
+                self._identity_invalidated = False
+                self._log(f"mcp session invalidated: sse auth "
+                          f"failed HTTP {status} on shared "
+                          f"principal credential; next dispatch "
+                          f"re-verifies identity")
+        asyncio.get_running_loop().create_task(_invalidate())
 
     def identity(self):
         return dict(self._identity)
@@ -1199,9 +1395,15 @@ class DaemonCore:
               "auth_mode": self._identity["auth_mode"],
               "principal": self._identity["principal"],
               "origin": self._identity["origin"],
+              "identity_protocol": self._identity["identity_protocol"],
+              "expected_scope": self._identity["expected_scope"],
               "uptime_s": round(time.time() - self.started_at, 1),
               "ssh_fetch_count": self.ssh_fetch_count,
               "session_connected": self._session is not None,
+              "server_auth_mode": (self._verified_identity or {}
+                                   ).get("auth_mode"),
+              "server_principal": (self._verified_identity or {}
+                                   ).get("principal"),
               "session_inits": self.session_inits,
               "reconnects": self.reconnects, "calls": self.calls,
               "transport": "unix",
@@ -1291,14 +1493,16 @@ async def serve_daemon(d=None, core=None):
                     resp = {"ok": True, "result": result}
                 except DaemonCallError as exc:
                     resp = {"ok": False, "error": str(exc),
-                            "unknown_outcome": exc.unknown_outcome}
+                            "unknown_outcome": exc.unknown_outcome,
+                            "identity_mismatch": exc.identity_mismatch}
             elif op == "list_read_count":
                 try:
                     out, total = await core.list_read_count(req["recipient"])
                     resp = {"ok": True, "result": out, "total": total}
                 except DaemonCallError as exc:
                     resp = {"ok": False, "error": str(exc),
-                            "unknown_outcome": False}
+                            "unknown_outcome": False,
+                            "identity_mismatch": exc.identity_mismatch}
             else:
                 resp = {"ok": False, "error": "unknown op"}
             writer.write((json.dumps(resp) + "\n").encode())
@@ -1354,12 +1558,15 @@ async def serve_daemon(d=None, core=None):
     sse_task = None
     if os.environ.get("MAILBOX_DAEMON_SSE") != "0":
         if core.sse is None:
-            recipient = sse_recipient()
+            # SSE subscribes as the identity bound at daemon start,
+            # never a re-read env value (issue #12).
+            recipient = core.identity()["principal"] or sse_recipient()
             core.sse = SseWakeSubscriber(
                 lambda: core.ensure_sse_secret(recipient), d,
                 recipient=recipient,
                 base_url=core.identity()["origin"],
-                log_fn=lambda m: _log(d, m))
+                log_fn=lambda m: _log(d, m),
+                on_auth_failed=core._sse_auth_failed)
         sse_task = asyncio.create_task(core.sse.run(stop_event))
     try:
         await stop_event.wait()
@@ -2083,7 +2290,9 @@ def _daemon_admin(cmd):
             st["identity_match"] = (
                 {"auth_mode": st.get("auth_mode"),
                  "principal": st.get("principal"),
-                 "origin": st.get("origin")}
+                 "origin": st.get("origin"),
+                 "identity_protocol": st.get("identity_protocol"),
+                 "expected_scope": st.get("expected_scope")}
                 == st["expected_identity"])
             print(json.dumps(st))
             return 0
