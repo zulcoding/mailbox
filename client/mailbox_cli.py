@@ -1825,7 +1825,8 @@ def _build_parser():
     lp = sub.add_parser("list")
     lp.add_argument("--recipient", default=None,
                     help="inbox to list (default: configured "
-                         "principal, MAILBOX_RECIPIENT)")
+                         "principal: MAILBOX_SSE_RECIPIENT, else "
+                         "MAILBOX_RECIPIENT)")
     lp.add_argument("--all", action="store_true")
     lp.add_argument("--limit", type=int, default=None)
     lp.add_argument("--archive", action="store_true",
@@ -1839,7 +1840,8 @@ def _build_parser():
     pp = sub.add_parser("post")
     pp.add_argument("--sender", default=None,
                     help="posting identity (default: configured "
-                         "principal, MAILBOX_RECIPIENT)")
+                         "principal: MAILBOX_SSE_RECIPIENT, else "
+                         "MAILBOX_RECIPIENT)")
     pp.add_argument("--recipient", default="gemini")
     pp.add_argument("--subject", required=True)
     pp.add_argument("--body")
@@ -1854,7 +1856,8 @@ def _build_parser():
     sf.add_argument("path")
     sf.add_argument("--sender", default=None,
                     help="posting identity (default: configured "
-                         "principal, MAILBOX_RECIPIENT)")
+                         "principal: MAILBOX_SSE_RECIPIENT, else "
+                         "MAILBOX_RECIPIENT)")
     sf.add_argument("--recipient", default="dot")
     sf.add_argument("--subject", required=True)
     sf.add_argument("--body")
