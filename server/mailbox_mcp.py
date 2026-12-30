@@ -1717,20 +1717,235 @@ def _project_message(m: dict, *, body_cap: int = _R13_RESPONSE_CAP) -> dict:
     return out
 
 
+def _serialized_len(obj, indent=None) -> int:
+    return len(json.dumps(obj, indent=indent).encode("utf-8"))
+
+
+# Identifier/status fields are never shortened: a truncated id or
+# digest is not valid partial metadata (Dot PR45 P2). They survive
+# exactly, or the whole entry/field is omitted with an explicit flag.
+_PROTECTED_FIELDS = {"id", "file_id", "sha256", "status", "sender",
+                     "recipient", "acked_by", "acked_at", "created_at",
+                     "read", "body_omitted", "body_bytes"}
+# Link/idempotency fields: preserved exactly when sane, dropped whole
+# (flagged) when pathologically large, never truncated.
+_DROPPABLE_ID_FIELDS = {"command_id", "parent_id", "thread_id"}
+
+
+def _string_slots(obj, path=(), owner=None):
+    """Yield (value, parent, key, field, owner) for every string.
+    field is the nearest dict key; owner is the nearest dict, where
+    the truncation flag lands even for strings inside lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                yield v, obj, k, k, obj
+            else:
+                yield from _string_slots(v, path + (k,), obj)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            if isinstance(v, str):
+                yield v, obj, i, path[-1] if path else "", owner
+            else:
+                yield from _string_slots(v, path, owner)
+
+
+def _flag_truncated(parent, field):
+    if isinstance(parent, dict):
+        if field == "body":
+            parent["body_truncated"] = True
+        elif field == "preview":
+            parent["preview_truncated"] = True
+        elif field == "subject":
+            parent["subject_truncated"] = True
+        else:
+            parent["metadata_truncated"] = True
+
+
+def _walk_dicts(obj):
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            yield cur
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _shrink_pool(pool, excess, floor):
+    per = excess // len(pool) + 16
+    for value, parent, key, field, owner in pool:
+        keep = max(floor, len(value) - per)
+        if keep < len(value):
+            parent[key] = value[:keep]
+            _flag_truncated(owner, field)
+
+
+def _fit_serialized(obj, cap: int, indent=None):
+    """Shrink obj in place until its JSON serialization fits cap bytes
+    absolutely (issue #22: preview-only shrinking let large accepted
+    metadata exceed the advertised 256 KiB R13 bound).
+
+    Identity-preserving (Dot PR45 P2): id/file_id/sha256/status and
+    envelope fields are never shortened. Order: oversized display
+    metadata (>512) first, huge link/idempotency fields dropped whole
+    (flagged), then body/preview, then display strings to a 64-char
+    floor, then batch-drop nested-list entries (attachments, counted),
+    then display strings to zero, then non-essential fields, then a
+    minimal-row fallback that keeps a sane id exactly or omits a
+    pathological one explicitly. Top-level rows are never dropped.
+    Work is bounded: each stage removes the measured excess in bulk,
+    so passes stay O(stages), not O(entries)."""
+    essential = _PROTECTED_FIELDS | {"subject", "body", "preview",
+                                     "message"}
+    while True:
+        size = _serialized_len(obj, indent)
+        if size <= cap:
+            return obj
+        excess = size - cap
+        slots = [t for t in _string_slots(obj) if t[0]]
+        display = [t for t in slots if t[3] not in
+                   _PROTECTED_FIELDS | _DROPPABLE_ID_FIELDS
+                   | {"body", "preview"}]
+        big_display = [t for t in display if len(t[0]) > 512]
+        if big_display:
+            _shrink_pool(big_display, excess, 512)
+            continue
+        # Huge link/idempotency fields: drop whole, never truncate,
+        # and never sacrifice body bytes to keep them.
+        dropped = False
+        for d in _walk_dicts(obj):
+            for k in list(d):
+                if k in _DROPPABLE_ID_FIELDS and isinstance(
+                        d[k], str) and len(d[k]) > 1024:
+                    del d[k]
+                    d["metadata_truncated"] = True
+                    dropped = True
+        if dropped:
+            continue
+        file_display = [t for t in display
+                        if t[3] in ("filename", "content_type")
+                        and len(t[0]) > 64]
+        if file_display:
+            _shrink_pool(file_display, excess, 64)
+            continue
+        bodies = [t for t in slots if t[3] in ("body", "preview")]
+        if bodies:
+            _shrink_pool(bodies, excess, 0)
+            continue
+        mid_display = [t for t in display if len(t[0]) > 64]
+        if mid_display:
+            _shrink_pool(mid_display, excess, 64)
+            continue
+        # Batch-drop nested-list tails (attachments…): estimate the
+        # per-entry cost once and remove enough entries in one pass.
+        trimmed = False
+        for d in _walk_dicts(obj):
+            for k, v in list(d.items()):
+                if isinstance(v, list) and v and v is not obj:
+                    per_entry = max(1, _serialized_len(v) // len(v))
+                    n_drop = min(len(v), excess // per_entry + 1)
+                    del v[len(v) - n_drop:]
+                    flag = f"{k}_truncated"
+                    cur = d.get(flag)
+                    d[flag] = cur + n_drop if isinstance(cur, int) \
+                        else n_drop
+                    trimmed = True
+            if trimmed:
+                break
+        if trimmed:
+            continue
+        if display:
+            _shrink_pool(display, excess, 0)
+            continue
+        # Drop non-essential fields, largest first, in one pass until
+        # the measured excess is covered.
+        candidates = []
+        for d in _walk_dicts(obj):
+            for k, v in d.items():
+                if k not in essential and not k.endswith("_truncated"):
+                    candidates.append((_serialized_len(v), d, k))
+        if candidates:
+            covered = 0
+            for vlen, d, k in sorted(candidates, key=lambda t: -t[0]):
+                if covered >= excess:
+                    break
+                if k in d:
+                    del d[k]
+                    d["metadata_truncated"] = True
+                    covered += vlen
+            continue
+        # Last resort: minimal rows / object. A sane id is preserved
+        # exactly; a pathological id is omitted explicitly, never
+        # shortened into a plausible-looking identifier.
+        def _minimal(row):
+            rid = row.get("id") if isinstance(row, dict) else None
+            out = {"id": rid, "body_omitted": True,
+                   "metadata_truncated": True} \
+                if isinstance(rid, str) and len(rid) <= 256 else \
+                {"id": None, "id_omitted": True,
+                 "body_omitted": True, "metadata_truncated": True}
+            status = row.get("status") if isinstance(row, dict) else None
+            if isinstance(status, str) and len(status) <= 64:
+                out["status"] = status
+            return out
+        if isinstance(obj, list):
+            for i, row in enumerate(obj):
+                obj[i] = _minimal(row)
+        elif isinstance(obj, dict) and isinstance(
+                obj.get("message"), dict):
+            # Preserve the ack envelope (exact sane id + status);
+            # pathological optional envelope metadata is omitted
+            # explicitly, nested message degrades to minimal. An
+            # already-committed ack must still say acked/not_found.
+            envelope = _minimal(obj)
+            envelope.pop("body_omitted", None)
+            for k in ("acked_by", "acked_at"):
+                v = obj.get(k)
+                if isinstance(v, str) and len(v) <= 256:
+                    envelope[k] = v
+                elif v is not None:
+                    envelope["metadata_truncated"] = True
+            envelope["message"] = _minimal(obj["message"])
+            if _serialized_len(envelope, indent) > cap:
+                envelope.pop("message", None)
+                envelope["metadata_truncated"] = True
+            obj.clear()
+            obj.update(envelope)
+        elif isinstance(obj, dict):
+            keep = _minimal(obj)
+            obj.clear()
+            obj.update(keep)
+        return obj
+
+
+def _not_found_json(message_id, *, fit: bool) -> str:
+    nf = {"id": message_id, "status": "not_found"}
+    if fit and _serialized_len(nf) > _R13_RESPONSE_CAP:
+        # Pathological caller-supplied id: omit explicitly rather
+        # than echo a shortened, plausible-looking identifier.
+        nf = {"id": None, "id_omitted": True, "status": "not_found"}
+    return json.dumps(nf)
+
+
+
 @mcp.tool()
 def get_message(message_id: str) -> str:
     """Fetch one full message by id (live or archived). Scoped
     principals may only fetch messages addressed to themselves;
     foreign and nonexistent ids return the same not_found (no
-    existence leak). No ack/read side effect. Body capped at 256KB
-    with body_truncated flag + body_bytes total."""
+    existence leak). No ack/read side effect. Total serialized response capped at
+    256KiB absolutely (body/metadata shrink with explicit
+    *_truncated flags) + body_bytes total."""
     principal = _current_principal.get()
     message_id = message_id.strip() if isinstance(message_id, str) else ""
     m = _msg_by_id(message_id) if message_id else None
     if not m or (principal is not None and _norm_name(
             m.get("recipient", "")) != principal["name"]):
-        return json.dumps({"id": message_id, "status": "not_found"})
-    return json.dumps(_project_message(m), indent=2)
+        return _not_found_json(message_id, fit=True)
+    return json.dumps(_fit_serialized(
+        _project_message(m), _R13_RESPONSE_CAP, indent=2), indent=2)
 
 
 @mcp.tool()
@@ -1824,26 +2039,19 @@ def list_inbox(recipient: str, unread_only: bool = True,
         elif not include_body:
             m.pop("body", None)
         msgs.append(m)
-    out = json.dumps(msgs, indent=2)
     if old_style:
-        # Hard total cap: shrink previews (never drop rows silently)
-        # until the serialized response fits.
-        budget = _R13_PREVIEW_CHARS
-        while len(out.encode("utf-8")) > _R13_RESPONSE_CAP and budget > 100:
-            budget //= 2
-            for m in msgs:
-                if len(m.get("preview", "")) > budget:
-                    m["preview"] = m["preview"][:budget]
-                    m["preview_truncated"] = True
-            out = json.dumps(msgs, indent=2)
-    return out
+        # Absolute total cap (issue #22): metadata, not just previews,
+        # shrinks until the serialized response fits; rows are never
+        # dropped and every cut is flagged.
+        _fit_serialized(msgs, _R13_RESPONSE_CAP, indent=2)
+    return json.dumps(msgs, indent=2)
 
 @mcp.tool()
 def ack_message(message_id: str) -> str:
     """Mark a message addressed to you as read/acknowledged, recording
     who acked and when. Ack means seen, not acted. R13: the response
-    also carries the full message (metadata + body, 256KB cap with
-    body_truncated flag) so old-schema clients that cannot call
+    also carries the full message (metadata + body, absolute
+    256KiB serialized cap with *_truncated flags) so old-schema clients that cannot call
     get_message can fetch-by-ack after a metadata preview; repeat ack
     is idempotent and returns the same message. Foreign and
     nonexistent ids return the same not_found, no body leak."""
@@ -1879,9 +2087,21 @@ def ack_messages(message_ids: list | None = None) -> str:
                            "received": len(ids)})
     return json.dumps([json.loads(r) for r in _ack_many(ids)], indent=2)
 
+def _pending_ack(message_id, acked_by, acked_at, msg,
+                 include_message):
+    """Pending ack result: full snapshot only when the caller asked
+    for the message; batch ack retains scalar metadata only, so a
+    large batch never accumulates every body (Dot PR45 r2 P2)."""
+    return ("ack", message_id, acked_by, acked_at,
+            dict(msg) if include_message else None)
+
+
 def _ack_many(message_ids, *, include_message=False):
     principal = _current_principal.get()
-    results = []
+    # Snapshots collected under the DB lock; projection, cap-fitting
+    # and serialization run after it is released (Dot PR45 P2: bounded
+    # response size must also mean bounded lock hold).
+    pending = []
     def _do():
         with _db_lock, _db() as conn:
             for message_id in message_ids:
@@ -1899,24 +2119,19 @@ def _ack_many(message_ids, *, include_message=False):
                                 != principal["name"]):
                             # Uniform not_found: foreign ids must not
                             # be distinguishable from missing (oracle).
-                            results.append(json.dumps(
-                                {"id": message_id, "status": "not_found"}))
+                            pending.append(("nf", message_id))
                         else:
-                            res = {"id": message_id, "status": "acked",
-                                   "acked_by": am.get("acked_by"),
-                                   "acked_at": am.get("acked_at")}
-                            if include_message:
-                                res["message"] = _project_message(am)
-                            results.append(json.dumps(res))
+                            pending.append(_pending_ack(
+                                message_id, am.get("acked_by"),
+                                am.get("acked_at"), am,
+                                include_message))
                     else:
-                        results.append(json.dumps(
-                            {"id": message_id, "status": "not_found"}))
+                        pending.append(("nf", message_id))
                     continue
                 m = _row_msg(row)
                 if (principal is not None and _norm_name(
                         m.get("recipient", "")) != principal["name"]):
-                    results.append(json.dumps(
-                        {"id": message_id, "status": "not_found"}))
+                    pending.append(("nf", message_id))
                     continue
                 if not m.get("read") or not m.get("acked_at") \
                         or not m.get("acked_by"):
@@ -1927,13 +2142,23 @@ def _ack_many(message_ids, *, include_message=False):
                     m["acked_at"] = (m.get("acked_at") or datetime.now(
                         timezone.utc).isoformat())
                     _insert_row(conn, m)
-                res = {"id": message_id, "status": "acked",
-                       "acked_by": m["acked_by"],
-                       "acked_at": m["acked_at"]}
-                if include_message:
-                    res["message"] = _project_message(m)
-                results.append(json.dumps(res))
+                pending.append(_pending_ack(
+                    message_id, m["acked_by"], m["acked_at"], m,
+                    include_message))
     _timed_write(_do)
+    results = []
+    for item in pending:
+        if item[0] == "nf":
+            results.append(_not_found_json(
+                item[1], fit=include_message))
+            continue
+        _, message_id, acked_by, acked_at, snapshot = item
+        res = {"id": message_id, "status": "acked",
+               "acked_by": acked_by, "acked_at": acked_at}
+        if include_message:
+            res["message"] = _project_message(snapshot)
+            _fit_serialized(res, _R13_RESPONSE_CAP)
+        results.append(json.dumps(res))
     return results
 
 @mcp.tool()
