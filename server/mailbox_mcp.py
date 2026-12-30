@@ -419,6 +419,32 @@ def _db():
             " ON messages(command_id, posted_by)",
         ):
             conn.execute(idx)
+        # Archive lookup fields live only inside payload JSON; without
+        # expression indexes the per-post id/thread collision check,
+        # command dedupe, thread scoping, and archive inbox pages scan
+        # the whole archive under _db_lock (issue #24). Expressions
+        # must match the query text exactly for SQLite to use them.
+        # A pre-existing malformed payload must not block startup:
+        # index build then fails and lookups degrade to the old scan;
+        # IF NOT EXISTS retries on the next start.
+        for idx in (
+            "CREATE INDEX IF NOT EXISTS idx_archive_command"
+            " ON messages_archive(json_extract(payload,'$.command_id'),"
+            " json_extract(payload,'$._posted_by'))",
+            "CREATE INDEX IF NOT EXISTS idx_archive_thread"
+            " ON messages_archive(json_extract(payload,'$.thread_id'))",
+            "CREATE INDEX IF NOT EXISTS idx_archive_recipient"
+            " ON messages_archive("
+            "lower(trim(json_extract(payload,'$.recipient'))),"
+            " lower(trim(json_extract(payload,'$.sender'))),"
+            " json_extract(payload,'$.created_at'))",
+        ):
+            try:
+                conn.execute(idx)
+            except sqlite3.Error as exc:
+                print("mailbox-store: archive index skipped"
+                      f" err={type(exc).__name__}", flush=True)
+                break
         conn.commit()
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         migrated = conn.execute(
