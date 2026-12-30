@@ -318,15 +318,35 @@ def secret() -> str:  # legacy helper, exits like the original CLI
 
 
 # ---------------------------------------------------------------- direct mode
-async def _call_once(tool, args):
+@contextlib.asynccontextmanager
+async def _mcp_session(url, headers=None):
+    """The ONE MCP transport factory for every credential-bearing
+    route (direct call, direct list/count, SDK-opt-in daemon).
+
+    Loopback origins (dev cleartext) always use RawMcpSession, whose
+    httpx client is trust_env=False: the SDK's default HTTP client
+    would inherit proxy env, and NO_PROXY additions are not an
+    enforcement equivalent for every accepted loopback form
+    (Dot PR43 P1). Non-loopback keeps the SDK transport unchanged.
+    RawMcpSession is resolved at call time (defined below).
+    """
+    if _is_loopback_host(urllib.parse.urlsplit(url).hostname):
+        async with RawMcpSession(url, headers=headers) as s:
+            yield s
+        return
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url, headers = mcp_endpoint()
     async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
-            await s.initialize()
-            res = await s.call_tool(tool, args)
-            return _result_text(res)
+            yield s
+
+
+async def _call_once(tool, args):
+    url, headers = mcp_endpoint()
+    async with _mcp_session(url, headers=headers) as s:
+        await s.initialize()
+        res = await s.call_tool(tool, args)
+        return _result_text(res)
 
 
 async def call(tool, args):
@@ -349,24 +369,21 @@ async def call(tool, args):
 async def list_with_read_count(recipient):
     """Unread list; if empty, count read in the SAME session/secret fetch
     instead of a second full SSH+initialize round-trip."""
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
     url, headers = mcp_endpoint()
-    async with streamablehttp_client(url, headers=headers) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
-            res = await s.call_tool("list_inbox",
-                  {"recipient": recipient, "unread_only": True,
-                   "include_body": False, "limit": 1000,
-                   "newest_first": True})
-            out = _result_text(res)
-            total = None
-            if json.loads(out) == []:
-                res2 = await s.call_tool("list_inbox",
-                      {"recipient": recipient, "unread_only": False,
-                       "include_body": False, "limit": 1000})
-                total = len(json.loads(_result_text(res2)))
-            return out, total
+    async with _mcp_session(url, headers=headers) as s:
+        await s.initialize()
+        res = await s.call_tool("list_inbox",
+              {"recipient": recipient, "unread_only": True,
+               "include_body": False, "limit": 1000,
+               "newest_first": True})
+        out = _result_text(res)
+        total = None
+        if json.loads(out) == []:
+            res2 = await s.call_tool("list_inbox",
+                  {"recipient": recipient, "unread_only": False,
+                   "include_body": False, "limit": 1000})
+            total = len(json.loads(_result_text(res2)))
+        return out, total
 
 
 async def list_retry(recipient):
@@ -469,11 +486,10 @@ class ToolError(RuntimeError):
 # ---------------------------------------------------------------- daemon core
 @contextlib.asynccontextmanager
 async def _default_session_factory(url, headers=None):
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-    async with streamablehttp_client(url, headers=headers) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            yield s
+    # SDK-opt-in daemon factory; loopback still direct-only via
+    # _mcp_session (Dot PR43 P1).
+    async with _mcp_session(url, headers=headers) as s:
+        yield s
 
 
 class McpHttp404Error(RuntimeError):

@@ -1376,6 +1376,34 @@ class TrustedOriginTests(unittest.TestCase):
         self.assertEqual(seen["ctor"], ("127.0.0.1", 8765))
         self.assertEqual(seen["path"], "/files/download/x")
 
+    def test_loopback_mcp_session_uses_raw_direct_transport(self):
+        # Dot PR43 P1: every MCP route (direct, list/count, SDK
+        # daemon factory) must enforce direct-only loopback, not
+        # inherit proxy env via the SDK default HTTP client.
+        made = []
+        class FakeRaw:
+            def __init__(self, url, headers=None):
+                made.append((url, headers))
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *exc):
+                return False
+        async def grab(factory, url):
+            async with factory(url, headers={"Authorization": "x"}) as s:
+                return s
+        with mock.patch.object(mc, "RawMcpSession", FakeRaw):
+            for url in ("http://127.0.0.1:8765/SECRET/mcp",
+                        "http://localhost:8765/mcp",
+                        "http://sub.localhost:8765/mcp",
+                        "http://[::1]:8765/mcp",
+                        "https://127.0.0.1:8765/mcp"):
+                sess = asyncio.run(grab(mc._mcp_session, url))
+                self.assertIsInstance(sess, FakeRaw, url)
+                sess = asyncio.run(
+                    grab(mc._default_session_factory, url))
+                self.assertIsInstance(sess, FakeRaw, url)
+        self.assertEqual(len(made), 10)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
