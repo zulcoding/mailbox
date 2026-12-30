@@ -147,6 +147,9 @@ class FileCliTest(unittest.TestCase):
         th.start()
         orig = cli._base_url
         cli._base_url = lambda: f"http://127.0.0.1:{srv.server_port}"
+        # Issue #13: cleartext loopback needs explicit dev opt-in.
+        saved_optin = os.environ.get("MAILBOX_ALLOW_INSECURE_LOOPBACK")
+        os.environ["MAILBOX_ALLOW_INSECURE_LOOPBACK"] = "1"
         try:
             with cli._http_stream("GET", "/files/download/x",
                                   "tok") as resp:
@@ -154,6 +157,10 @@ class FileCliTest(unittest.TestCase):
                 self.assertEqual(len(resp.read()), 10400)
         finally:
             cli._base_url = orig
+            if saved_optin is None:
+                os.environ.pop("MAILBOX_ALLOW_INSECURE_LOOPBACK", None)
+            else:
+                os.environ["MAILBOX_ALLOW_INSECURE_LOOPBACK"] = saved_optin
             srv.shutdown()
         self.assertNotEqual((seen["connection"] or "").lower(), "close")
         self.assertEqual(seen["auth"], "Bearer tok")
