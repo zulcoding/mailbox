@@ -121,8 +121,14 @@ def _merged_no_proxy(*values):
                 entries.append(entry)
     if "*" in entries:
         return "*"
-    for entry in ("127.0.0.1", "localhost"):
-        if entry not in seen:
+    # Every loopback form _validate_mailbox_base accepts must bypass
+    # proxies (Dot PR43 P1): 127/8 via 127.0.0.1 is NOT enough for
+    # httpx/urllib exact matching, so ::1 and .localhost (subdomain
+    # suffix) are explicit. Exact-entry check, not the dedupe key:
+    # ".localhost" and "localhost" are distinct NO_PROXY semantics.
+    present = {e.lower() for e in entries}
+    for entry in ("127.0.0.1", "localhost", "::1", ".localhost"):
+        if entry not in present:
             entries.append(entry)
     return ",".join(entries)
 
@@ -141,10 +147,28 @@ LOG_CAP = 1024 * 1024
 
 
 def _sanitize(text, secret_value=None):
-    """Strip anything that could carry the secret path from an error."""
+    """Strip anything that could carry a credential from an error.
+
+    Origin-aware (Dot PR43 P1): the legacy secret path can ride on
+    ANY configured HTTPS origin, not only the old hardcoded host,
+    and direct-mode errors may not know the secret value. So redact
+    (a) the exact secret when known, (b) the first path segment
+    after the configured base, (c) any host's /<segment>/mcp or
+    /<segment>/events URL shape, (d) Bearer values.
+    """
     s = str(text)
     if secret_value:
         s = s.replace(secret_value, "<redacted>")
+    try:
+        base = _mailbox_base()
+    except Exception:
+        base = None
+    if base:
+        s = re.sub(re.escape(base) + r"/[^/\s'\"]+",
+                   base + "/<redacted>", s)
+    s = re.sub(r"(?i)(https?://[^/\s'\"]+/)[^/\s'\"]+"
+               r"(/(?:mcp|events)(?:[/?\s'\"]|$))",
+               r"\1<redacted>\2", s)
     s = re.sub(r"(mailbox\.halotec\.my\.id/)[^/\s'\"]+", r"\1<redacted>", s)
     s = re.sub(r"(?i)(bearer\s+)[^\s'\"]+", r"\1<redacted>", s)
     return s[:500]
@@ -534,6 +558,9 @@ class RawMcpSession:
     async def __aenter__(self):
         import httpx
         self._client = httpx.AsyncClient(
+            # Loopback (dev cleartext) never transits a proxy.
+            trust_env=not _is_loopback_host(
+                urllib.parse.urlsplit(self._url).hostname),
             timeout=httpx.Timeout(30, read=300),
             limits=httpx.Limits(max_connections=5,
                                 max_keepalive_connections=5,
@@ -825,6 +852,8 @@ class SseWakeSubscriber:
         hdrs = {"Accept": "text/event-stream"}
         hdrs.update(headers or {})
         async with httpx.AsyncClient(
+                trust_env=not _is_loopback_host(
+                    urllib.parse.urlsplit(url).hostname),
                 timeout=httpx.Timeout(15, read=90)) as client:
             async with client.stream("GET", url, headers=hdrs) as resp:
                 yield resp.status_code, resp.aiter_lines()
@@ -1538,6 +1567,10 @@ def _sha256_file(path):
 def _proxy_for(scheme, host):
     """Honor *_proxy/no_proxy env like urllib did (http.client does
     not). Returns urlsplit of proxy or None for direct."""
+    if _is_loopback_host(host):
+        # Credential-bearing loopback traffic is direct-only, even
+        # if NO_PROXY was edited after import (Dot PR43 P1).
+        return None
     no_proxy = (os.environ.get("no_proxy")
                 or os.environ.get("NO_PROXY") or "")
     host_l = (host or "").lower()
@@ -1596,7 +1629,10 @@ def _http_stream(method, path, token, *, body_file=None, size=None,
     parts = urllib.parse.urlsplit(base)
     conn_cls = (http.client.HTTPSConnection if parts.scheme == "https"
                 else http.client.HTTPConnection)
-    proxy = _proxy_for(parts.scheme, parts.hostname)
+    # Cleartext exists only as loopback dev transport: force direct,
+    # never a proxy intermediary (Dot PR43 P1).
+    proxy = (None if parts.scheme == "http"
+             else _proxy_for(parts.scheme, parts.hostname))
     if proxy is not None:
         conn = conn_cls(proxy.hostname, proxy.port or 80,
                         timeout=FILE_TIMEOUT)

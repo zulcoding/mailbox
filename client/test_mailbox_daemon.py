@@ -1317,6 +1317,65 @@ class TrustedOriginTests(unittest.TestCase):
         with self.assertRaises(mc.DaemonIdentityMismatch):
             mc._check_daemon_identity(status, expected=expected)
 
+    def test_sanitize_redacts_secret_path_on_any_origin(self):
+        # Dot PR43 P1: direct-mode errors may carry the legacy
+        # secret-path URL on a nondefault origin, secret unknown.
+        with self._env(MAILBOX_BASE_URL="https://mailbox.rizeva.my.id"):
+            out = mc._sanitize(
+                "ConnectError https://mailbox.rizeva.my.id/"
+                "S3CR3TPATH/mcp failed")
+            self.assertNotIn("S3CR3TPATH", out)
+            self.assertIn("<redacted>", out)
+        # Even with a different configured base, the /<seg>/mcp and
+        # /<seg>/events shapes redact on any host.
+        out = mc._sanitize(
+            "GET https://other.example/ANOTHERSECRET/events/stream 401")
+        self.assertNotIn("ANOTHERSECRET", out)
+        out = mc._sanitize("POST http://127.0.0.1:8765/DEVSECRET/mcp")
+        self.assertNotIn("DEVSECRET", out)
+
+    def test_loopback_never_proxied(self):
+        # Dot PR43 P1: every accepted loopback form is direct-only
+        # for file transfer, regardless of proxy env / NO_PROXY edits.
+        with mock.patch.dict(os.environ, {
+                "http_proxy": "http://proxy.example:3128",
+                "https_proxy": "http://proxy.example:3128",
+                "no_proxy": "", "NO_PROXY": ""}):
+            for host in ("127.0.0.1", "127.1.2.3", "localhost",
+                         "sub.localhost", "::1"):
+                self.assertIsNone(mc._proxy_for("http", host), host)
+                self.assertIsNone(mc._proxy_for("https", host), host)
+            self.assertIsNotNone(
+                mc._proxy_for("https", "mailbox.example"))
+        merged = mc._merged_no_proxy(None, None)
+        for entry in ("127.0.0.1", "localhost", "::1", ".localhost"):
+            self.assertIn(entry, merged.split(","))
+
+    def test_cleartext_file_stream_ignores_proxy_env(self):
+        seen = {}
+        class FakeResp:
+            status = 200
+            def read(self, n=-1): return b"ok"
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                seen["ctor"] = (host, port)
+            def request(self, method, path, body=None, headers=None):
+                seen["path"] = path
+            def getresponse(self): return FakeResp()
+            def close(self): pass
+        with self._env(MAILBOX_BASE_URL="http://127.0.0.1:8765",
+                       MAILBOX_ALLOW_INSECURE_LOOPBACK="1",
+                       http_proxy="http://proxy.example:3128",
+                       HTTP_PROXY="http://proxy.example:3128",
+                       no_proxy="", NO_PROXY=""):
+            with mock.patch.object(mc.http.client, "HTTPConnection",
+                                   FakeConn):
+                with mc._http_stream("GET", "/files/download/x",
+                                     "tok") as resp:
+                    self.assertEqual(resp.read(), b"ok")
+        self.assertEqual(seen["ctor"], ("127.0.0.1", 8765))
+        self.assertEqual(seen["path"], "/files/download/x")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
