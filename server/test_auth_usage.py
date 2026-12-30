@@ -185,6 +185,24 @@ async def main():
         "params": {"name": "auth_usage_inventory", "arguments": {}}})
     print("snapshot secret-free, healthz aggregate-only, tool admin ok")
 
+    # whoami (issue #12): server-derived authenticated identity +
+    # own scope only; scoped principals may call it, admin explicit.
+    assert mod._principal_allows(muse, {
+        "method": "tools/call",
+        "params": {"name": "whoami", "arguments": {}}})
+    tok = mod._current_principal.set(muse)
+    try:
+        who = json.loads(mod.whoami())
+    finally:
+        mod._current_principal.reset(tok)
+    assert who == {"principal": "muse", "auth_mode": "principal",
+                   "send_to": ["dot", "gemini"], "act_as": []}, who
+    assert MUSE not in json.dumps(who) and DOT not in json.dumps(who)
+    who_admin = json.loads(mod.whoami())
+    assert who_admin == {"principal": None, "auth_mode": "admin",
+                         "send_to": None, "act_as": None}, who_admin
+    print("whoami identity assertion ok")
+
     # window provenance: totals are meaningless without their window
     assert inv["window"]["started_at"] <= inv["window"]["now"], inv
     assert inv["window"]["window_seconds"] >= 0, inv

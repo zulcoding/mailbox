@@ -25,6 +25,11 @@ class FakeSession:
                                "FAKESECRET/mcp")
 
     async def call_tool(self, tool, args):
+        if tool == "whoami":
+            self.factory.whoami_calls += 1
+            if self.factory.whoami_error is not None:
+                raise self.factory.whoami_error
+            return _res(json.dumps(self.factory.whoami))
         self.factory.calls.append((tool, dict(args)))
         if self.factory.delay:
             await asyncio.sleep(self.factory.delay)
@@ -49,6 +54,12 @@ class FakeFactory:
     def __init__(self):
         self.inits = 0
         self.calls = []
+        self.whoami_calls = 0
+        self.whoami_error = None
+        # Server-derived assertion; default legacy admin. Principal
+        # tests override with their principal's assertion.
+        self.whoami = {"principal": None, "auth_mode": "admin",
+                       "send_to": None, "act_as": None}
         self.fail_init = 0
         self.fail_calls = 0
         self.delay = 0
@@ -177,6 +188,16 @@ def _res(t):
 class S:
     async def initialize(self): pass
     async def call_tool(self, tool, args):
+        if tool == "whoami":
+            ident = core.identity()
+            if ident["auth_mode"] == "principal":
+                return _res(json.dumps({{
+                    "principal": ident["principal"],
+                    "auth_mode": "principal",
+                    "send_to": ["dot"], "act_as": []}}))
+            return _res(json.dumps({{"principal": None,
+                                    "auth_mode": "admin",
+                                    "send_to": None, "act_as": None}}))
         if tool == "ping": return _res("pong fake")
         if tool == "list_inbox": return _res("[]")
         return _res(json.dumps({{"status": "ok"}}))
@@ -287,6 +308,8 @@ class RawTransportTests(unittest.IsolatedAsyncioTestCase):
         state = {"n": 0}
 
         async def flaky(self, tool, args):
+            if tool == "whoami":
+                return await orig(self, tool, args)
             state["n"] += 1
             if state["n"] == 1:
                 raise mc.McpHttp404Error("mcp HTTP 404")
@@ -335,6 +358,8 @@ class DotBoundaryTests(unittest.IsolatedAsyncioTestCase):
         state = {"n": 0}
 
         async def tool_err(self, tool, args):
+            if tool == "whoami":
+                return await orig(self, tool, args)
             state["n"] += 1
             return types.SimpleNamespace(
                 isError=True,
@@ -400,6 +425,17 @@ class DotBoundaryTests(unittest.IsolatedAsyncioTestCase):
                                 "jsonrpc": "2.0", "id": json["id"],
                                 "result": {"protocolVersion":
                                            "2025-03-26"}}).encode())
+                        elif rpc_method == "tools/call" and \
+                                json["params"]["name"] == "whoami":
+                            yield Resp(200, json_module.dumps({
+                                "jsonrpc": "2.0", "id": json["id"],
+                                "result": {"content": [{
+                                    "type": "text",
+                                    "text": json_module.dumps({
+                                        "principal": None,
+                                        "auth_mode": "admin",
+                                        "send_to": None,
+                                        "act_as": None})}]}}).encode())
                         elif rpc_method == "tools/call":
                             posts.append(json["params"]["name"])
                             yield Resp(404, body.encode())
@@ -1044,12 +1080,15 @@ class McpPrincipalModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_daemon_principal_session_bearer_no_admin_fetch(self):
         seen = {}
+        fake = FakeFactory()
+        fake.whoami = {"principal": "muse", "auth_mode": "principal",
+                       "send_to": ["dot"], "act_as": []}
 
         @contextlib.asynccontextmanager
         async def factory(url, headers=None):
             seen["url"] = url
             seen["headers"] = headers
-            yield FakeSession(FakeFactory())
+            yield FakeSession(fake)
 
         admin_calls = []
         core = mc.DaemonCore(
@@ -1225,6 +1264,140 @@ class DaemonIdentityTests(unittest.TestCase):
         self.assertEqual(st["principal"], "muse")
         self.assertEqual(st["origin"], "https://mailbox.halotec.my.id")
         self.assertNotIn("FAKESECRET", json.dumps(st))
+
+
+class AuthenticatedIdentityTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #12: declared identity is not authenticated identity.
+    Every session exact-matches the server whoami assertion before
+    dispatch; stale override for another principal is terminal."""
+
+    def _principal_core(self, factory):
+        return mc.DaemonCore(
+            secret_provider=lambda: "ADMINPATH",
+            sse_secret_provider=lambda r: "PRINCIPAL-" + r,
+            session_factory=factory, mcp_principal=True,
+            principal_identity="muse")
+
+    async def test_stale_override_wrong_principal_terminal(self):
+        # Configured muse, credential actually authenticates as dot:
+        # no tool dispatch, no retry, known non-execution.
+        factory = FakeFactory()
+        factory.whoami = {"principal": "dot", "auth_mode": "principal",
+                          "send_to": ["muse"], "act_as": []}
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            factory.inits += 1
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("get_message", {"message_id": "x"})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertFalse(cm.exception.unknown_outcome)
+        self.assertEqual(factory.calls, [])       # nothing dispatched
+        self.assertEqual(factory.whoami_calls, 1)  # no retry
+        self.assertEqual(factory.inits, 1)
+        await core.close_session()
+
+    async def test_admin_credential_refused_for_principal(self):
+        factory = FakeFactory()  # whoami defaults to admin assertion
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("list_inbox", {"recipient": "muse"})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertEqual(factory.calls, [])
+        await core.close_session()
+
+    async def test_principal_credential_refused_for_legacy(self):
+        core, factory, _ = make_core()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": ["dot"], "act_as": []}
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("ping", {})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertEqual(factory.calls, [])
+        await core.close_session()
+
+    async def test_whoami_unavailable_old_server_terminal(self):
+        core, factory, _ = make_core()
+        factory.whoami_error = RuntimeError("unknown tool: whoami")
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("list_inbox", {"recipient": "muse"})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertFalse(cm.exception.unknown_outcome)
+        self.assertEqual(factory.calls, [])
+        self.assertEqual(factory.whoami_calls, 1)  # read not retried
+        await core.close_session()
+
+    async def test_malformed_scope_refused(self):
+        factory = FakeFactory()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": "dot", "act_as": []}
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("ping", {})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertEqual(factory.calls, [])
+        await core.close_session()
+
+    async def test_matching_principal_dispatches_and_status(self):
+        factory = FakeFactory()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": ["dot", "gemini"], "act_as": []}
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        st = core.status()
+        self.assertEqual(st["server_auth_mode"], "principal")
+        self.assertEqual(st["server_principal"], "muse")
+        await core.close_session()
+        self.assertIsNone(core.status()["server_principal"])
+
+    async def test_direct_mode_mismatch_terminal_no_retry(self):
+        calls = []
+
+        class Sess:
+            async def initialize(self):
+                pass
+
+            async def call_tool(self, tool, args):
+                calls.append(tool)
+                if tool == "whoami":
+                    return _res(json.dumps({
+                        "principal": "dot", "auth_mode": "principal",
+                        "send_to": ["muse"], "act_as": []}))
+                return _res("[]")
+
+        @contextlib.asynccontextmanager
+        async def fake_session(url, headers=None):
+            yield Sess()
+
+        env = {"MAILBOX_MCP_PRINCIPAL": "1",
+               "MAILBOX_RECIPIENT": "muse",
+               "MAILBOX_PRINCIPAL_SECRET": "STALE-OVERRIDE"}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(mc, "_mcp_session", fake_session):
+            with self.assertRaises(mc.IdentityAssertionError):
+                await mc.call("list_inbox", {"recipient": "muse"})
+        self.assertEqual(calls, ["whoami"])  # read never dispatched
 
 
 class TrustedOriginTests(unittest.TestCase):

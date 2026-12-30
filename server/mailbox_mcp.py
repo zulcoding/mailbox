@@ -1431,6 +1431,29 @@ def ping() -> str:
     """Health check. Returns pong with server time."""
     return "pong " + datetime.now(timezone.utc).isoformat()
 
+def _identity_assertion(principal) -> dict:
+    """Server-derived authenticated identity (issue #12): who the
+    presented credential actually authenticated as, never a
+    client-declared name. Scope is the principal's own send_to /
+    act_as; admin is explicit (principal None, scope None =
+    unrestricted legacy admin), so a scoped credential can never be
+    mistaken for admin or vice versa. No secrets."""
+    if principal is None:
+        return {"principal": None, "auth_mode": "admin",
+                "send_to": None, "act_as": None}
+    return {"principal": principal["name"], "auth_mode": "principal",
+            "send_to": sorted(_send_to_for(principal["name"])),
+            "act_as": sorted(principal.get("act_as") or set())}
+
+@mcp.tool()
+def whoami() -> str:
+    """Authenticated identity assertion: the principal this session's
+    credential authenticated as (server-derived), its auth_mode
+    (principal|admin) and its own send_to/act_as scope. Clients must
+    exact-match this against their configured identity before
+    dispatch and treat any mismatch as terminal (issue #12)."""
+    return json.dumps(_identity_assertion(_current_principal.get()))
+
 def _norm_name(name: str) -> str:
     # Agent names are case-insensitive ('Muse' == 'muse'). Normalizing on
     # both write and read prevents replies from silently disappearing from
@@ -2676,8 +2699,8 @@ def _principal_allows(principal: dict, rpc) -> bool:
         return False
     tool = params.get("name", "")
     args = params.get("arguments") or {}
-    if tool == "ping":
-        return True
+    if tool in ("ping", "whoami"):
+        return True  # whoami only reveals the caller's own identity
     if tool == "list_inbox":
         return _norm_name(args.get("recipient", "")) == name
     if tool == "post_message":
