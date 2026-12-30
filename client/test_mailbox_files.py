@@ -147,6 +147,9 @@ class FileCliTest(unittest.TestCase):
         th.start()
         orig = cli._base_url
         cli._base_url = lambda: f"http://127.0.0.1:{srv.server_port}"
+        # Issue #13: cleartext loopback needs explicit dev opt-in.
+        saved_optin = os.environ.get("MAILBOX_ALLOW_INSECURE_LOOPBACK")
+        os.environ["MAILBOX_ALLOW_INSECURE_LOOPBACK"] = "1"
         try:
             with cli._http_stream("GET", "/files/download/x",
                                   "tok") as resp:
@@ -154,6 +157,10 @@ class FileCliTest(unittest.TestCase):
                 self.assertEqual(len(resp.read()), 10400)
         finally:
             cli._base_url = orig
+            if saved_optin is None:
+                os.environ.pop("MAILBOX_ALLOW_INSECURE_LOOPBACK", None)
+            else:
+                os.environ["MAILBOX_ALLOW_INSECURE_LOOPBACK"] = saved_optin
             srv.shutdown()
         self.assertNotEqual((seen["connection"] or "").lower(), "close")
         self.assertEqual(seen["auth"], "Bearer tok")
@@ -277,11 +284,12 @@ class FileCliTest(unittest.TestCase):
     def test_no_proxy_merge_preserves_operator_entries(self):
         # Issue #27: import must merge, not overwrite, operator NO_PROXY.
         self.assertEqual(cli._merged_no_proxy(None, None),
-                         "127.0.0.1,localhost")
+                         "127.0.0.1,localhost,::1,.localhost")
         self.assertEqual(
             cli._merged_no_proxy(" .internal.example , localhost ",
                                  "INTERNAL.example,db.corp.example"),
-            ".internal.example,localhost,db.corp.example,127.0.0.1")
+            ".internal.example,localhost,db.corp.example,127.0.0.1,"
+            "::1,.localhost")
         # Exact "*" wildcard must stay exactly "*": appending loopback
         # entries breaks exact-wildcard consumers (urllib proxy_bypass).
         self.assertEqual(cli._merged_no_proxy("*", ""), "*")
@@ -307,7 +315,8 @@ class FileCliTest(unittest.TestCase):
                 Path(__file__).parent / "mailbox_cli.py")
             fresh = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(fresh)
-            merged = ".corp.example,internal.example,127.0.0.1,localhost"
+            merged = (".corp.example,internal.example,127.0.0.1,"
+                      "localhost,::1,.localhost")
             self.assertEqual(os.environ["no_proxy"], merged)
             self.assertEqual(os.environ["NO_PROXY"], merged)
             self.assertIsNone(fresh._proxy_for("https", "db.corp.example"))

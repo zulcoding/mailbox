@@ -1209,11 +1209,13 @@ class DaemonIdentityTests(unittest.TestCase):
             os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
             self.assertEqual(mc.daemon_identity(),
                              {"auth_mode": "principal",
-                              "principal": "muse"})
+                              "principal": "muse",
+                              "origin": "https://mailbox.halotec.my.id"})
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
             self.assertEqual(mc.daemon_identity(),
-                             {"auth_mode": "legacy", "principal": None})
+                             {"auth_mode": "legacy", "principal": None,
+                              "origin": "https://mailbox.halotec.my.id"})
         core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
                              session_factory=FakeFactory(),
                              mcp_principal=True,
@@ -1221,7 +1223,186 @@ class DaemonIdentityTests(unittest.TestCase):
         st = core.status()
         self.assertEqual(st["auth_mode"], "principal")
         self.assertEqual(st["principal"], "muse")
+        self.assertEqual(st["origin"], "https://mailbox.halotec.my.id")
         self.assertNotIn("FAKESECRET", json.dumps(st))
+
+
+class TrustedOriginTests(unittest.TestCase):
+    """Issue #13: one validated HTTPS origin for MCP/SSE/files;
+    cleartext non-local rejected before any credential fetch;
+    loopback http only with explicit dev opt-in; origin mismatch
+    between CLI and warm daemon refused."""
+
+    def _env(self, **kw):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MAILBOX_BASE_URL",
+                            "MAILBOX_ALLOW_INSECURE_LOOPBACK")}
+        env.update(kw)
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_cleartext_nonlocal_rejected_before_secret_fetch(self):
+        calls = []
+        with self._env(MAILBOX_BASE_URL="http://mailbox.example"):
+            with self.assertRaises(RuntimeError):
+                mc.mcp_endpoint(
+                    secret_provider=lambda: calls.append(1) or "S",
+                    principal_provider=lambda: calls.append(1) or "S",
+                    principal=True)
+            with self.assertRaises(RuntimeError):
+                mc._base_url()
+            with self.assertRaises(RuntimeError):
+                mc.daemon_identity()
+        self.assertEqual(calls, [])
+
+    def test_custom_https_origin_used_everywhere(self):
+        with self._env(MAILBOX_BASE_URL="https://mailbox.rizeva.my.id/"):
+            url, _ = mc.mcp_endpoint(secret_provider=lambda: "ADMINPATH",
+                                     principal=False)
+            self.assertEqual(
+                url, "https://mailbox.rizeva.my.id/ADMINPATH/mcp")
+            self.assertEqual(mc._base_url(),
+                             "https://mailbox.rizeva.my.id")
+            self.assertEqual(mc.daemon_identity()["origin"],
+                             "https://mailbox.rizeva.my.id")
+            with tempfile.TemporaryDirectory() as td:
+                async def provider():
+                    return "FAKESECRET"
+                sub = mc.SseWakeSubscriber(provider, td)
+                self.assertEqual(sub._base_url,
+                                 "https://mailbox.rizeva.my.id")
+
+    def test_loopback_http_needs_explicit_optin(self):
+        for base in ("http://127.0.0.1:8765", "http://localhost:8765",
+                     "http://[::1]:8765"):
+            with self._env(MAILBOX_BASE_URL=base):
+                with self.assertRaises(RuntimeError, msg=base):
+                    mc._base_url()
+            with self._env(MAILBOX_BASE_URL=base,
+                           MAILBOX_ALLOW_INSECURE_LOOPBACK="1"):
+                self.assertEqual(mc._base_url(), base)
+        # Opt-in never widens to non-loopback cleartext.
+        with self._env(MAILBOX_BASE_URL="http://mailbox.example",
+                       MAILBOX_ALLOW_INSECURE_LOOPBACK="1"):
+            with self.assertRaises(RuntimeError):
+                mc._base_url()
+
+    def test_userinfo_query_fragment_scheme_rejected(self):
+        for base in ("https://user:pass@mailbox.example",
+                     "https://mailbox.example/?x=1",
+                     "https://mailbox.example/#frag",
+                     "ftp://mailbox.example",
+                     "mailbox.example", ""):
+            with self._env(MAILBOX_BASE_URL=base):
+                with self.assertRaises(RuntimeError, msg=base):
+                    mc._base_url()
+
+    def test_normalization_for_exact_origin_compare(self):
+        with self._env(MAILBOX_BASE_URL="HTTPS://Mailbox.Example:443/"):
+            self.assertEqual(mc._base_url(), "https://mailbox.example")
+
+    def test_origin_mismatch_daemon_refused(self):
+        with self._env(MAILBOX_BASE_URL="https://mailbox.rizeva.my.id"):
+            expected = mc.daemon_identity()
+        status = {"auth_mode": expected["auth_mode"],
+                  "principal": expected["principal"],
+                  "origin": "https://mailbox.halotec.my.id"}
+        with self.assertRaises(mc.DaemonIdentityMismatch):
+            mc._check_daemon_identity(status, expected=expected)
+        status["origin"] = expected["origin"]
+        self.assertIs(mc._check_daemon_identity(status,
+                                                expected=expected),
+                      status)
+        # Old daemon reporting no origin never matches.
+        del status["origin"]
+        with self.assertRaises(mc.DaemonIdentityMismatch):
+            mc._check_daemon_identity(status, expected=expected)
+
+    def test_sanitize_redacts_secret_path_on_any_origin(self):
+        # Dot PR43 P1: direct-mode errors may carry the legacy
+        # secret-path URL on a nondefault origin, secret unknown.
+        with self._env(MAILBOX_BASE_URL="https://mailbox.rizeva.my.id"):
+            out = mc._sanitize(
+                "ConnectError https://mailbox.rizeva.my.id/"
+                "S3CR3TPATH/mcp failed")
+            self.assertNotIn("S3CR3TPATH", out)
+            self.assertIn("<redacted>", out)
+        # Even with a different configured base, the /<seg>/mcp and
+        # /<seg>/events shapes redact on any host.
+        out = mc._sanitize(
+            "GET https://other.example/ANOTHERSECRET/events/stream 401")
+        self.assertNotIn("ANOTHERSECRET", out)
+        out = mc._sanitize("POST http://127.0.0.1:8765/DEVSECRET/mcp")
+        self.assertNotIn("DEVSECRET", out)
+
+    def test_loopback_never_proxied(self):
+        # Dot PR43 P1: every accepted loopback form is direct-only
+        # for file transfer, regardless of proxy env / NO_PROXY edits.
+        with mock.patch.dict(os.environ, {
+                "http_proxy": "http://proxy.example:3128",
+                "https_proxy": "http://proxy.example:3128",
+                "no_proxy": "", "NO_PROXY": ""}):
+            for host in ("127.0.0.1", "127.1.2.3", "localhost",
+                         "sub.localhost", "::1"):
+                self.assertIsNone(mc._proxy_for("http", host), host)
+                self.assertIsNone(mc._proxy_for("https", host), host)
+            self.assertIsNotNone(
+                mc._proxy_for("https", "mailbox.example"))
+        merged = mc._merged_no_proxy(None, None)
+        for entry in ("127.0.0.1", "localhost", "::1", ".localhost"):
+            self.assertIn(entry, merged.split(","))
+
+    def test_cleartext_file_stream_ignores_proxy_env(self):
+        seen = {}
+        class FakeResp:
+            status = 200
+            def read(self, n=-1): return b"ok"
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                seen["ctor"] = (host, port)
+            def request(self, method, path, body=None, headers=None):
+                seen["path"] = path
+            def getresponse(self): return FakeResp()
+            def close(self): pass
+        with self._env(MAILBOX_BASE_URL="http://127.0.0.1:8765",
+                       MAILBOX_ALLOW_INSECURE_LOOPBACK="1",
+                       http_proxy="http://proxy.example:3128",
+                       HTTP_PROXY="http://proxy.example:3128",
+                       no_proxy="", NO_PROXY=""):
+            with mock.patch.object(mc.http.client, "HTTPConnection",
+                                   FakeConn):
+                with mc._http_stream("GET", "/files/download/x",
+                                     "tok") as resp:
+                    self.assertEqual(resp.read(), b"ok")
+        self.assertEqual(seen["ctor"], ("127.0.0.1", 8765))
+        self.assertEqual(seen["path"], "/files/download/x")
+
+    def test_loopback_mcp_session_uses_raw_direct_transport(self):
+        # Dot PR43 P1: every MCP route (direct, list/count, SDK
+        # daemon factory) must enforce direct-only loopback, not
+        # inherit proxy env via the SDK default HTTP client.
+        made = []
+        class FakeRaw:
+            def __init__(self, url, headers=None):
+                made.append((url, headers))
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *exc):
+                return False
+        async def grab(factory, url):
+            async with factory(url, headers={"Authorization": "x"}) as s:
+                return s
+        with mock.patch.object(mc, "RawMcpSession", FakeRaw):
+            for url in ("http://127.0.0.1:8765/SECRET/mcp",
+                        "http://localhost:8765/mcp",
+                        "http://sub.localhost:8765/mcp",
+                        "http://[::1]:8765/mcp",
+                        "https://127.0.0.1:8765/mcp"):
+                sess = asyncio.run(grab(mc._mcp_session, url))
+                self.assertIsInstance(sess, FakeRaw, url)
+                sess = asyncio.run(
+                    grab(mc._default_session_factory, url))
+                self.assertIsInstance(sess, FakeRaw, url)
+        self.assertEqual(len(made), 10)
 
 
 if __name__ == "__main__":

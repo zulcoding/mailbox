@@ -37,10 +37,68 @@ old per-invocation SSH + initialize behaviour. Secrets are never
 stored on disk, logged, or put in argv (the SSE env override above is
 the one deliberate exception, operator-supplied).
 """
-import argparse, asyncio, contextlib, fcntl, hashlib, json, os, re, socket
+import argparse, asyncio, contextlib, fcntl, hashlib, ipaddress, json, os, re, socket
 import http.client, struct, subprocess, sys, tempfile, time
 import urllib.parse
 from pathlib import Path
+DEFAULT_MAILBOX_BASE = "https://mailbox.halotec.my.id"
+
+
+def _is_loopback_host(host):
+    host = (host or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_mailbox_base(raw):
+    """One trusted origin for MCP, SSE and file transfer (issue #13).
+
+    HTTPS only; cleartext HTTP is accepted solely for a loopback host
+    with the explicit dev opt-in MAILBOX_ALLOW_INSECURE_LOOPBACK=1.
+    Userinfo/query/fragment are rejected so a credential can never
+    ride in the configured base, and the result is normalized
+    (lowercase scheme/host, default port dropped) so origin
+    comparison in daemon identity is exact. An optional path prefix
+    is preserved for proxied deployments. Raises RuntimeError --
+    callers must validate BEFORE fetching/sending any credential.
+    """
+    raw = (raw or "").strip()
+    if not raw or any(c.isspace() for c in raw) or "\\" in raw:
+        raise RuntimeError("invalid MAILBOX_BASE_URL")
+    parts = urllib.parse.urlsplit(raw)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        raise RuntimeError("invalid MAILBOX_BASE_URL") from None
+    if (scheme not in ("http", "https") or not host
+            or parts.username or parts.password
+            or parts.query or parts.fragment):
+        raise RuntimeError("invalid MAILBOX_BASE_URL")
+    if scheme == "http":
+        allowed = os.environ.get(
+            "MAILBOX_ALLOW_INSECURE_LOOPBACK", "").strip().lower() \
+            in ("1", "true", "yes")
+        if not (allowed and _is_loopback_host(host)):
+            raise RuntimeError(
+                "MAILBOX_BASE_URL must be https (cleartext http is "
+                "loopback-only with MAILBOX_ALLOW_INSECURE_LOOPBACK=1)")
+    netloc = f"[{host}]" if ":" in host else host
+    if port and port != (443 if scheme == "https" else 80):
+        netloc = f"{netloc}:{port}"
+    return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
+
+
+def _mailbox_base():
+    """Configured trusted origin (MAILBOX_BASE_URL), validated."""
+    return _validate_mailbox_base(os.environ.get(
+        "MAILBOX_BASE_URL", DEFAULT_MAILBOX_BASE))
+
 
 def _merged_no_proxy(*values):
     """Union operator no_proxy entries with loopback defaults.
@@ -63,8 +121,14 @@ def _merged_no_proxy(*values):
                 entries.append(entry)
     if "*" in entries:
         return "*"
-    for entry in ("127.0.0.1", "localhost"):
-        if entry not in seen:
+    # Every loopback form _validate_mailbox_base accepts must bypass
+    # proxies (Dot PR43 P1): 127/8 via 127.0.0.1 is NOT enough for
+    # httpx/urllib exact matching, so ::1 and .localhost (subdomain
+    # suffix) are explicit. Exact-entry check, not the dedupe key:
+    # ".localhost" and "localhost" are distinct NO_PROXY semantics.
+    present = {e.lower() for e in entries}
+    for entry in ("127.0.0.1", "localhost", "::1", ".localhost"):
+        if entry not in present:
             entries.append(entry)
     return ",".join(entries)
 
@@ -83,10 +147,28 @@ LOG_CAP = 1024 * 1024
 
 
 def _sanitize(text, secret_value=None):
-    """Strip anything that could carry the secret path from an error."""
+    """Strip anything that could carry a credential from an error.
+
+    Origin-aware (Dot PR43 P1): the legacy secret path can ride on
+    ANY configured HTTPS origin, not only the old hardcoded host,
+    and direct-mode errors may not know the secret value. So redact
+    (a) the exact secret when known, (b) the first path segment
+    after the configured base, (c) any host's /<segment>/mcp or
+    /<segment>/events URL shape, (d) Bearer values.
+    """
     s = str(text)
     if secret_value:
         s = s.replace(secret_value, "<redacted>")
+    try:
+        base = _mailbox_base()
+    except Exception:
+        base = None
+    if base:
+        s = re.sub(re.escape(base) + r"/[^/\s'\"]+",
+                   base + "/<redacted>", s)
+    s = re.sub(r"(?i)(https?://[^/\s'\"]+/)[^/\s'\"]+"
+               r"(/(?:mcp|events)(?:[/?\s'\"]|$))",
+               r"\1<redacted>\2", s)
     s = re.sub(r"(mailbox\.halotec\.my\.id/)[^/\s'\"]+", r"\1<redacted>", s)
     s = re.sub(r"(?i)(bearer\s+)[^\s'\"]+", r"\1<redacted>", s)
     return s[:500]
@@ -203,8 +285,10 @@ def daemon_identity(principal=None, recipient=None):
     Legacy admin mode has no principal identity (None)."""
     mode = mcp_principal_mode() if principal is None else bool(principal)
     ident = (recipient or sse_recipient()).strip().lower() if mode else None
+    # Origin is part of identity: a warm daemon bound to another
+    # mailbox origin must never serve this CLI (issue #13).
     return {"auth_mode": "principal" if mode else "legacy",
-            "principal": ident}
+            "principal": ident, "origin": _mailbox_base()}
 
 
 def mcp_endpoint(secret_provider=fetch_secret,
@@ -218,12 +302,12 @@ def mcp_endpoint(secret_provider=fetch_secret,
     Fail-closed: a principal-secret fetch error propagates; there is
     deliberately NO fallback to the admin path (that would silently
     re-widen scope and hide a broken migration)."""
+    base = _mailbox_base()  # validate before fetching any credential
     if mcp_principal_mode() if principal is None else principal:
-        return ("https://mailbox.halotec.my.id/mcp",
+        return (f"{base}/mcp",
                 {"Authorization":
                  f"Bearer {principal_provider()}"})
-    return (f"https://mailbox.halotec.my.id/{secret_provider()}/mcp",
-            None)
+    return (f"{base}/{secret_provider()}/mcp", None)
 
 
 def secret() -> str:  # legacy helper, exits like the original CLI
@@ -234,15 +318,35 @@ def secret() -> str:  # legacy helper, exits like the original CLI
 
 
 # ---------------------------------------------------------------- direct mode
-async def _call_once(tool, args):
+@contextlib.asynccontextmanager
+async def _mcp_session(url, headers=None):
+    """The ONE MCP transport factory for every credential-bearing
+    route (direct call, direct list/count, SDK-opt-in daemon).
+
+    Loopback origins (dev cleartext) always use RawMcpSession, whose
+    httpx client is trust_env=False: the SDK's default HTTP client
+    would inherit proxy env, and NO_PROXY additions are not an
+    enforcement equivalent for every accepted loopback form
+    (Dot PR43 P1). Non-loopback keeps the SDK transport unchanged.
+    RawMcpSession is resolved at call time (defined below).
+    """
+    if _is_loopback_host(urllib.parse.urlsplit(url).hostname):
+        async with RawMcpSession(url, headers=headers) as s:
+            yield s
+        return
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
-    url, headers = mcp_endpoint()
     async with streamablehttp_client(url, headers=headers) as (r, w, _):
         async with ClientSession(r, w) as s:
-            await s.initialize()
-            res = await s.call_tool(tool, args)
-            return _result_text(res)
+            yield s
+
+
+async def _call_once(tool, args):
+    url, headers = mcp_endpoint()
+    async with _mcp_session(url, headers=headers) as s:
+        await s.initialize()
+        res = await s.call_tool(tool, args)
+        return _result_text(res)
 
 
 async def call(tool, args):
@@ -265,24 +369,21 @@ async def call(tool, args):
 async def list_with_read_count(recipient):
     """Unread list; if empty, count read in the SAME session/secret fetch
     instead of a second full SSH+initialize round-trip."""
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
     url, headers = mcp_endpoint()
-    async with streamablehttp_client(url, headers=headers) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
-            res = await s.call_tool("list_inbox",
-                  {"recipient": recipient, "unread_only": True,
-                   "include_body": False, "limit": 1000,
-                   "newest_first": True})
-            out = _result_text(res)
-            total = None
-            if json.loads(out) == []:
-                res2 = await s.call_tool("list_inbox",
-                      {"recipient": recipient, "unread_only": False,
-                       "include_body": False, "limit": 1000})
-                total = len(json.loads(_result_text(res2)))
-            return out, total
+    async with _mcp_session(url, headers=headers) as s:
+        await s.initialize()
+        res = await s.call_tool("list_inbox",
+              {"recipient": recipient, "unread_only": True,
+               "include_body": False, "limit": 1000,
+               "newest_first": True})
+        out = _result_text(res)
+        total = None
+        if json.loads(out) == []:
+            res2 = await s.call_tool("list_inbox",
+                  {"recipient": recipient, "unread_only": False,
+                   "include_body": False, "limit": 1000})
+            total = len(json.loads(_result_text(res2)))
+        return out, total
 
 
 async def list_retry(recipient):
@@ -345,16 +446,20 @@ class DaemonIdentityMismatch(RuntimeError):
 def _check_daemon_identity(status, expected=None):
     expected = expected or daemon_identity()
     actual = {"auth_mode": status.get("auth_mode"),
-              "principal": status.get("principal")}
+              "principal": status.get("principal"),
+              "origin": status.get("origin")}
     if actual != expected:
         raise DaemonIdentityMismatch(
             f"daemon auth identity mismatch: running daemon "
             f"auth_mode={actual['auth_mode']!r} "
             f"principal={actual['principal']!r}, requested "
             f"auth_mode={expected['auth_mode']!r} "
-            f"principal={expected['principal']!r}; refusing to "
+            f"principal={expected['principal']!r} "
+            f"origin={expected.get('origin')!r} "
+            f"(daemon origin={actual['origin']!r}); refusing to "
             f"dispatch (no fallback) -- run daemon-restart with "
-            f"matching MAILBOX_MCP_PRINCIPAL/MAILBOX_RECIPIENT")
+            f"matching MAILBOX_MCP_PRINCIPAL/MAILBOX_RECIPIENT/"
+            f"MAILBOX_BASE_URL")
     return status
 
 
@@ -381,11 +486,10 @@ class ToolError(RuntimeError):
 # ---------------------------------------------------------------- daemon core
 @contextlib.asynccontextmanager
 async def _default_session_factory(url, headers=None):
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-    async with streamablehttp_client(url, headers=headers) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            yield s
+    # SDK-opt-in daemon factory; loopback still direct-only via
+    # _mcp_session (Dot PR43 P1).
+    async with _mcp_session(url, headers=headers) as s:
+        yield s
 
 
 class McpHttp404Error(RuntimeError):
@@ -470,6 +574,9 @@ class RawMcpSession:
     async def __aenter__(self):
         import httpx
         self._client = httpx.AsyncClient(
+            # Loopback (dev cleartext) never transits a proxy.
+            trust_env=not _is_loopback_host(
+                urllib.parse.urlsplit(self._url).hostname),
             timeout=httpx.Timeout(30, read=300),
             limits=httpx.Limits(max_connections=5,
                                 max_keepalive_connections=5,
@@ -603,7 +710,7 @@ class SseWakeSubscriber:
     list_inbox stays the source of truth."""
 
     def __init__(self, secret_provider, runtime_dir, recipient=None,
-                 base_url="https://mailbox.halotec.my.id",
+                 base_url=None,
                  transport=None, sleep=None, log_fn=None,
                  backoff_base=1.0, backoff_cap=60.0,
                  not_found_delay=120.0, path_compat=None):
@@ -619,7 +726,8 @@ class SseWakeSubscriber:
         self._path_compat = (
             os.environ.get("MAILBOX_SECRET_PATH_COMPAT") == "1"
             if path_compat is None else bool(path_compat))
-        self._base_url = base_url.rstrip("/")
+        self._base_url = _validate_mailbox_base(
+            _mailbox_base() if base_url is None else base_url)
         self._transport = transport or self._httpx_transport
         self._sleep = sleep  # async (seconds, stop_event) -> None
         self._log = log_fn or (lambda msg: None)
@@ -760,6 +868,8 @@ class SseWakeSubscriber:
         hdrs = {"Accept": "text/event-stream"}
         hdrs.update(headers or {})
         async with httpx.AsyncClient(
+                trust_env=not _is_loopback_host(
+                    urllib.parse.urlsplit(url).hostname),
                 timeout=httpx.Timeout(15, read=90)) as client:
             async with client.stream("GET", url, headers=hdrs) as resp:
                 yield resp.status_code, resp.aiter_lines()
@@ -957,12 +1067,12 @@ class DaemonCore:
             # the identity bound at start, not re-read from env.
             sec = await self.ensure_sse_secret(
                 self._identity["principal"])
-            url = "https://mailbox.halotec.my.id/mcp"
+            url = f"{self._identity['origin']}/mcp"
             factory_ctx = self._session_factory(
                 url, headers={"Authorization": f"Bearer {sec}"})
         else:
             sec = await self.ensure_secret()
-            url = f"https://mailbox.halotec.my.id/{sec}/mcp"
+            url = f"{self._identity['origin']}/{sec}/mcp"
             factory_ctx = self._session_factory(url)
         self._session_secret = sec  # for error sanitizing only
         stack = contextlib.AsyncExitStack()
@@ -1088,6 +1198,7 @@ class DaemonCore:
         st = {"ok": True, "pid": os.getpid(),
               "auth_mode": self._identity["auth_mode"],
               "principal": self._identity["principal"],
+              "origin": self._identity["origin"],
               "uptime_s": round(time.time() - self.started_at, 1),
               "ssh_fetch_count": self.ssh_fetch_count,
               "session_connected": self._session is not None,
@@ -1247,6 +1358,7 @@ async def serve_daemon(d=None, core=None):
             core.sse = SseWakeSubscriber(
                 lambda: core.ensure_sse_secret(recipient), d,
                 recipient=recipient,
+                base_url=core.identity()["origin"],
                 log_fn=lambda m: _log(d, m))
         sse_task = asyncio.create_task(core.sse.run(stop_event))
     try:
@@ -1458,8 +1570,8 @@ def list_via_daemon(recipient):
 FILE_TIMEOUT = float(os.environ.get("MAILBOX_FILE_TIMEOUT", "600"))
 
 def _base_url():
-    return os.environ.get(
-        "MAILBOX_BASE_URL", "https://mailbox.halotec.my.id").rstrip("/")
+    # Same trusted origin as MCP/SSE (issue #13), validated.
+    return _mailbox_base()
 
 def _sha256_file(path):
     h = hashlib.sha256()
@@ -1471,6 +1583,10 @@ def _sha256_file(path):
 def _proxy_for(scheme, host):
     """Honor *_proxy/no_proxy env like urllib did (http.client does
     not). Returns urlsplit of proxy or None for direct."""
+    if _is_loopback_host(host):
+        # Credential-bearing loopback traffic is direct-only, even
+        # if NO_PROXY was edited after import (Dot PR43 P1).
+        return None
     no_proxy = (os.environ.get("no_proxy")
                 or os.environ.get("NO_PROXY") or "")
     host_l = (host or "").lower()
@@ -1525,12 +1641,14 @@ def _http_stream(method, path, token, *, body_file=None, size=None,
     # public proxy/Traefik path truncating FileResponse downloads
     # under Connection:close (IncompleteRead 2372/5930 of 10400,
     # consistent) while raw http.client/curl delivered byte-exact.
-    parts = urllib.parse.urlsplit(_base_url())
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise RuntimeError("invalid MAILBOX_BASE_URL")
+    base = _validate_mailbox_base(_base_url())
+    parts = urllib.parse.urlsplit(base)
     conn_cls = (http.client.HTTPSConnection if parts.scheme == "https"
                 else http.client.HTTPConnection)
-    proxy = _proxy_for(parts.scheme, parts.hostname)
+    # Cleartext exists only as loopback dev transport: force direct,
+    # never a proxy intermediary (Dot PR43 P1).
+    proxy = (None if parts.scheme == "http"
+             else _proxy_for(parts.scheme, parts.hostname))
     if proxy is not None:
         conn = conn_cls(proxy.hostname, proxy.port or 80,
                         timeout=FILE_TIMEOUT)
@@ -1555,7 +1673,7 @@ def _http_stream(method, path, token, *, body_file=None, size=None,
     full_path = (parts.path.rstrip("/") + path) or "/"
     if proxy is not None and parts.scheme == "http":
         # Plain-HTTP proxying uses absolute-form request target.
-        full_path = _base_url() + path
+        full_path = base + path
         if proxy.username:
             import base64 as _b64
             cred = urllib.parse.unquote(proxy.username)
@@ -1964,7 +2082,8 @@ def _daemon_admin(cmd):
             st["expected_identity"] = daemon_identity()
             st["identity_match"] = (
                 {"auth_mode": st.get("auth_mode"),
-                 "principal": st.get("principal")}
+                 "principal": st.get("principal"),
+                 "origin": st.get("origin")}
                 == st["expected_identity"])
             print(json.dumps(st))
             return 0
