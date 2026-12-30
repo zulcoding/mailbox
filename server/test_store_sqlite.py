@@ -302,3 +302,105 @@ assert "BEGIN IMMEDIATE serialize" not in _src
 assert _src.count("BEGIN IMMEDIATE") == 1, _src.count("BEGIN IMMEDIATE")
 print("storage docs match implementation ok (issue #29)")
 print("R12 ALL PASS")
+
+# --- issue #24: archive expression indexes (no full-archive scans) ---
+as_principal("muse")
+_bulk = [(f"archbulk{i:05d}", json.dumps(
+    {"id": f"archbulk{i:05d}", "thread_id": f"thbulk{i:05d}",
+     "sender": "muse", "recipient": f"user{i % 50}", "subject": "s",
+     "body": "b", "created_at": now.isoformat(), "read": True,
+     "command_id": f"cmd-bulk-{i}", "_posted_by": "muse"}),
+    now.isoformat()) for i in range(3000)]
+conn.executemany(
+    "INSERT OR IGNORE INTO messages_archive(id,payload,archived_at)"
+    " VALUES(?,?,?)", _bulk)
+conn.commit()
+_idx_names = {r[0] for r in conn.execute(
+    "SELECT name FROM sqlite_master WHERE type='index'"
+    " AND tbl_name='messages_archive'")}
+assert {"idx_archive_command", "idx_archive_thread",
+        "idx_archive_recipient"} <= _idx_names, _idx_names
+
+def _plan(sql, params):
+    return " | ".join(r[3] for r in conn.execute(
+        "EXPLAIN QUERY PLAN " + sql, params))
+
+# exact query shapes from _command_lookup / _scope_thread_id /
+# post_message collision check / list_inbox archive branch
+_p = _plan("SELECT payload FROM messages_archive"
+           " WHERE json_extract(payload,'$.command_id')=?"
+           " AND json_extract(payload,'$._posted_by')=?",
+           ("cmd-bulk-2999", "muse"))
+assert "SEARCH messages_archive USING INDEX idx_archive_command" in _p, _p
+assert "SCAN messages_archive" not in _p, _p
+_p = _plan("SELECT json_extract(payload,'$.sender'),"
+           " json_extract(payload,'$.recipient')"
+           " FROM messages_archive WHERE id=?"
+           " OR json_extract(payload,'$.thread_id')=?",
+           ("thbulk02999", "thbulk02999"))
+assert "idx_archive_thread" in _p and "SCAN messages_archive" not in _p, _p
+_p = _plan("SELECT 1 FROM messages_archive WHERE id=?"
+           " OR json_extract(payload,'$.thread_id')=?",
+           ("nope1234", "nope1234"))
+assert "idx_archive_thread" in _p and "SCAN messages_archive" not in _p, _p
+_p = _plan("SELECT payload FROM messages_archive"
+           " WHERE lower(trim(json_extract(payload,'$.recipient')))=?"
+           " AND lower(trim(json_extract(payload,'$.sender')))=?",
+           ("muse", "dot"))
+assert "SEARCH messages_archive USING INDEX idx_archive_recipient" in _p, _p
+assert "SCAN messages_archive" not in _p, _p
+print("archive lookups use expression indexes, no scan ok (#24)")
+
+# correctness over the seeded archive, incl. mixed-case legacy payload
+_hit = mod._command_lookup("cmd-bulk-2999", "muse")
+assert _hit and _hit["id"] == "archbulk02999", _hit
+assert mod._command_lookup("cmd-bulk-2999", "dot") is None
+assert mod._scope_thread_id("thbulk02999", ("muse", "user49")) \
+    == "thbulk02999"
+assert mod._scope_thread_id("thbulk02999", ("dot", "muse")) \
+    != "thbulk02999"
+_mixed = json.loads(mod.list_inbox(
+    "muse", unread_only=False, limit=50, include_archive=True,
+    sender="dot"))
+assert "mixedcase1" in [m["id"] for m in _mixed], _mixed
+_t0 = time.perf_counter()
+for _i in range(50):
+    assert mod._command_lookup(f"cmd-bulk-{2900 + _i}", "muse")
+_ms = (time.perf_counter() - _t0) * 1000
+assert _ms < 1000, _ms  # generous bound; indexed lookups are ~ms total
+print(f"archive indexed lookup correctness ok, 50 lookups {_ms:.1f}ms (#24)")
+
+# malformed pre-existing archive payload: startup degrades to scan,
+# never blocks serving; valid archived rows stay reachable by id
+_bad_dir = _tf.mkdtemp(prefix="mbbadarch-")
+_bad_db = Path(_bad_dir) / "mailbox.db"
+import sqlite3 as _sq
+_c = _sq.connect(str(_bad_db))
+_c.execute("CREATE TABLE messages_archive(id TEXT PRIMARY KEY,"
+           " payload TEXT NOT NULL, archived_at TEXT)")
+_c.execute("INSERT INTO messages_archive VALUES('badjson1','{oops',?)",
+           (now.isoformat(),))
+_c.execute("INSERT INTO messages_archive VALUES('validarch1',?,?)",
+           (json.dumps({"id": "validarch1", "thread_id": "validarch1",
+                        "sender": "dot", "recipient": "muse",
+                        "subject": "s", "body": "b",
+                        "created_at": now.isoformat(), "read": True}),
+            now.isoformat()))
+_c.commit(); _c.close()
+_bad_snippet = (
+    "import importlib.util,sys;"
+    "spec=importlib.util.spec_from_file_location('mb',sys.argv[1]);"
+    "m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);"
+    "m._db();print('started', m._msg_by_id('validarch1')['id'])")
+_r = _sp.run([_sys.executable, "-c", _bad_snippet,
+              str(Path(__file__).parent / "mailbox_mcp.py")],
+             env=dict(os.environ,
+                      MAILBOX_STORE=str(Path(_bad_dir) / "mailbox.json"),
+                      MAILBOX_STORE_DB=str(_bad_db),
+                      MAILBOX_ARCHIVE_DAYS="0"),
+             capture_output=True, text=True)
+assert _r.returncode == 0, _r.stderr
+assert "archive index skipped" in _r.stdout, _r.stdout
+assert "started validarch1" in _r.stdout, _r.stdout
+print("malformed archive payload degrades, startup unblocked ok (#24)")
+print("R14 ALL PASS")
