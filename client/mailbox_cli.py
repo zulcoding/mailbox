@@ -3,7 +3,7 @@
 
 Usage (from this folder, using .venv):
   .venv/bin/python mailbox_cli.py ping
-  .venv/bin/python mailbox_cli.py list [--recipient muse] [--all]
+  .venv/bin/python mailbox_cli.py list [--recipient <principal>] [--all]
   .venv/bin/python mailbox_cli.py list --all --limit 5 --no-body --newest
   .venv/bin/python mailbox_cli.py post --subject "..." --body-file report.md
   .venv/bin/python mailbox_cli.py post --subject "..." --body "..."
@@ -1800,14 +1800,32 @@ def _list_is_default(a):
             and a.include_body is None and not a.newest and not a.sender)
 
 
-def main(argv=None):
+def _resolve_identity_defaults(a):
+    """Fill unset identity args from the configured principal (#25).
+
+    list --recipient and post/send-file --sender default to the bound
+    principal identity (MAILBOX_SSE_RECIPIENT / MAILBOX_RECIPIENT,
+    else "muse" for back-compat) instead of hardcoding "muse", so a
+    non-muse principal polls/posts as itself. An explicit argument
+    always wins. Destination defaults (post -> gemini, send-file ->
+    dot) are not identity and stay untouched."""
+    if a.cmd == "list" and a.recipient is None:
+        a.recipient = sse_recipient()
+    if a.cmd in ("post", "send-file") and a.sender is None:
+        a.sender = sse_recipient()
+    return a
+
+
+def _build_parser():
     p = argparse.ArgumentParser()
     p.add_argument("--direct", action="store_true",
                    help="bypass daemon (old SSH-per-call behaviour)")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="{ping,list,get,post,ack,daemon-status,daemon-start,daemon-stop,daemon-restart}")
     sub.add_parser("ping")
     lp = sub.add_parser("list")
-    lp.add_argument("--recipient", default="muse")
+    lp.add_argument("--recipient", default=None,
+                    help="inbox to list (default: configured "
+                         "principal, MAILBOX_RECIPIENT)")
     lp.add_argument("--all", action="store_true")
     lp.add_argument("--limit", type=int, default=None)
     lp.add_argument("--archive", action="store_true",
@@ -1819,7 +1837,9 @@ def main(argv=None):
     lp.add_argument("--newest", action="store_true")
     lp.add_argument("--sender", default="")
     pp = sub.add_parser("post")
-    pp.add_argument("--sender", default="muse")
+    pp.add_argument("--sender", default=None,
+                    help="posting identity (default: configured "
+                         "principal, MAILBOX_RECIPIENT)")
     pp.add_argument("--recipient", default="gemini")
     pp.add_argument("--subject", required=True)
     pp.add_argument("--body")
@@ -1832,7 +1852,9 @@ def main(argv=None):
     sf = sub.add_parser("send-file", help="stream a file to a recipient "
                         "and post a message with it attached")
     sf.add_argument("path")
-    sf.add_argument("--sender", default="muse")
+    sf.add_argument("--sender", default=None,
+                    help="posting identity (default: configured "
+                         "principal, MAILBOX_RECIPIENT)")
     sf.add_argument("--recipient", default="dot")
     sf.add_argument("--subject", required=True)
     sf.add_argument("--body")
@@ -1851,7 +1873,11 @@ def main(argv=None):
     with contextlib.suppress(Exception):  # hide internal cmd from help
         sub._choices_actions = [c for c in sub._choices_actions
                                 if c.dest != "_daemon"]
-    a = p.parse_args(argv)
+    return p
+
+
+def main(argv=None):
+    a = _resolve_identity_defaults(_build_parser().parse_args(argv))
 
     if a.cmd == "_daemon":
         return asyncio.run(serve_daemon())
