@@ -1249,12 +1249,16 @@ class DaemonIdentityTests(unittest.TestCase):
             self.assertEqual(mc.daemon_identity(),
                              {"auth_mode": "principal",
                               "principal": "muse",
-                              "origin": "https://mailbox.halotec.my.id"})
+                              "origin": "https://mailbox.halotec.my.id",
+                              "identity_protocol":
+                                  mc.IDENTITY_PROTOCOL})
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MAILBOX_MCP_PRINCIPAL", None)
             self.assertEqual(mc.daemon_identity(),
                              {"auth_mode": "legacy", "principal": None,
-                              "origin": "https://mailbox.halotec.my.id"})
+                              "origin": "https://mailbox.halotec.my.id",
+                              "identity_protocol":
+                                  mc.IDENTITY_PROTOCOL})
         core = mc.DaemonCore(secret_provider=lambda: "FAKESECRET",
                              session_factory=FakeFactory(),
                              mcp_principal=True,
@@ -1400,6 +1404,89 @@ class AuthenticatedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["whoami"])  # read never dispatched
 
 
+    def test_prefix_daemon_without_protocol_refused(self):
+        # Dot PR46 P1: declared mode/principal/origin all match but
+        # the daemon predates mandatory whoami assertion (no
+        # identity_protocol): refused at status check, and a new
+        # daemon refuses dispatch lacking the protocol version.
+        expected = {"auth_mode": "legacy", "principal": None,
+                    "origin": "https://mailbox.halotec.my.id",
+                    "identity_protocol": mc.IDENTITY_PROTOCOL}
+        old_status = {"auth_mode": "legacy", "principal": None,
+                      "origin": "https://mailbox.halotec.my.id"}
+        with self.assertRaises(mc.DaemonIdentityMismatch):
+            mc._check_daemon_identity(old_status, expected=expected)
+        stale = dict(old_status, identity_protocol=1)
+        with self.assertRaises(mc.DaemonIdentityMismatch):
+            mc._check_daemon_identity(stale, expected=expected)
+
+    async def test_pinned_scope_exact_equality(self):
+        # Dot PR46 P2: pinned expected scope must match exactly.
+        factory = FakeFactory()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": ["dot", "gemini"], "act_as": []}
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        with mock.patch.dict(os.environ,
+                             {"MAILBOX_EXPECTED_SEND_TO": "dot"}):
+            with self.assertRaises(mc.DaemonCallError) as cm:
+                await core.call("ping", {})
+            self.assertTrue(cm.exception.identity_mismatch)
+            self.assertEqual(factory.calls, [])
+        with mock.patch.dict(
+                os.environ,
+                {"MAILBOX_EXPECTED_SEND_TO": "gemini, dot",
+                 "MAILBOX_EXPECTED_ACT_AS": ""}):
+            self.assertEqual(await core.call("ping", {}), "pong fake")
+        await core.close_session()
+
+    async def test_sse_auth_failure_invalidates_principal_session(self):
+        # Dot PR46 P2: shared credential definitively rejected by
+        # SSE -> MCP session/assertion/cache dropped; next dispatch
+        # re-initializes and re-verifies whoami first.
+        factory = FakeFactory()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": ["dot"], "act_as": []}
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            factory.inits += 1
+            yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertIsNotNone(core._verified_identity)
+        core._sse_auth_failed(401)
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if core._session is None:
+                break
+        self.assertIsNone(core._session)
+        self.assertIsNone(core._verified_identity)
+        self.assertNotIn("muse", core._sse_secrets)
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertEqual(factory.inits, 2)
+        self.assertEqual(factory.whoami_calls, 2)  # re-verified
+        await core.close_session()
+
+    async def test_sse_auth_failure_keeps_legacy_session(self):
+        # Legacy admin MCP credential differs from SSE principal:
+        # SSE rejection must not invalidate the admin session.
+        core, factory, _ = make_core()
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        core._sse_auth_failed(403)
+        await asyncio.sleep(0.05)
+        self.assertIsNotNone(core._session)
+        self.assertIsNotNone(core._verified_identity)
+        await core.close_session()
+
+
 class TrustedOriginTests(unittest.TestCase):
     """Issue #13: one validated HTTPS origin for MCP/SSE/files;
     cleartext non-local rejected before any credential fetch;
@@ -1478,7 +1565,8 @@ class TrustedOriginTests(unittest.TestCase):
             expected = mc.daemon_identity()
         status = {"auth_mode": expected["auth_mode"],
                   "principal": expected["principal"],
-                  "origin": "https://mailbox.halotec.my.id"}
+                  "origin": "https://mailbox.halotec.my.id",
+                  "identity_protocol": mc.IDENTITY_PROTOCOL}
         with self.assertRaises(mc.DaemonIdentityMismatch):
             mc._check_daemon_identity(status, expected=expected)
         status["origin"] = expected["origin"]
