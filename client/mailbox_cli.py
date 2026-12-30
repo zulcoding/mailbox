@@ -1170,6 +1170,11 @@ class DaemonCore:
         # the existing session/assertion is unusable from this
         # instant, before async cleanup runs (Dot PR46 R2 P2).
         self._identity_invalidated = False
+        # Bumped on every invalidation; a dispatch captures it at
+        # entry and must still match after session setup, so an
+        # invalidation landing mid-initialize also blocks dispatch
+        # (Dot PR46 R3 P2: guard covers setup -> dispatch).
+        self._identity_generation = 0
         self._lock = asyncio.Lock()
         self._secret_lock = asyncio.Lock()
         self._last_ok = 0.0
@@ -1248,14 +1253,17 @@ class DaemonCore:
 
     async def _call_raw(self, tool, args):
         """Caller holds the lock. Raises DaemonCallError with sent flag."""
-        if self._identity_invalidated:
-            # Cleanup pending: rejected assertion must not dispatch.
-            raise DaemonCallError(
+        def _invalidated():
+            return DaemonCallError(
                 "authenticated identity invalidated by SSE auth "
                 "rejection on the shared principal credential; "
                 "refusing to dispatch until cleanup + re-"
                 "verification complete (no fallback)",
                 unknown_outcome=False, identity_mismatch=True)
+        if self._identity_invalidated:
+            # Cleanup pending: rejected assertion must not dispatch.
+            raise _invalidated()
+        generation = self._identity_generation
         try:
             session = await self.ensure_session()
         except IdentityAssertionError as exc:
@@ -1266,6 +1274,11 @@ class DaemonCore:
             raise DaemonCallError(
                 f"{type(exc).__name__}: {_sanitize(exc, self._session_secret or self._secret)}",
                 unknown_outcome=False)
+        if (self._identity_invalidated
+                or generation != self._identity_generation):
+            # Invalidation landed during session setup/verification:
+            # this operation has not dispatched yet and must not.
+            raise _invalidated()
         try:
             res = await asyncio.wait_for(
                 session.call_tool(tool, args), self._timeout_for(tool))
@@ -1360,6 +1373,7 @@ class DaemonCore:
         if not self._mcp_principal:
             return
         self._identity_invalidated = True  # immediate, pre-cleanup
+        self._identity_generation += 1
         async def _invalidate():
             async with self._lock:
                 await self.close_session()

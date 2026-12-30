@@ -1526,6 +1526,43 @@ class AuthenticatedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await core.close_session()
 
 
+    async def test_invalidation_during_session_setup_blocks(self):
+        # Dot PR46 R3 P2: invalidation landing mid-initialize (not
+        # just warm session) blocks the not-yet-dispatched call.
+        factory = FakeFactory()
+        factory.whoami = {"principal": "muse",
+                          "auth_mode": "principal",
+                          "send_to": ["dot"], "act_as": []}
+        holder = {}
+
+        class SlowInitSession(FakeSession):
+            async def initialize(self):
+                holder["core"]._sse_auth_failed(401)
+
+        @contextlib.asynccontextmanager
+        async def fac(url, headers=None):
+            factory.inits += 1
+            if factory.inits == 1:
+                yield SlowInitSession(factory)
+            else:
+                yield FakeSession(factory)
+
+        core = self._principal_core(fac)
+        holder["core"] = core
+        with self.assertRaises(mc.DaemonCallError) as cm:
+            await core.call("ping", {})
+        self.assertTrue(cm.exception.identity_mismatch)
+        self.assertFalse(cm.exception.unknown_outcome)
+        self.assertEqual(factory.calls, [])  # never dispatched
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if not core._identity_invalidated:
+                break
+        self.assertEqual(await core.call("ping", {}), "pong fake")
+        self.assertEqual(factory.inits, 2)
+        await core.close_session()
+
+
 class TrustedOriginTests(unittest.TestCase):
     """Issue #13: one validated HTTPS origin for MCP/SSE/files;
     cleartext non-local rejected before any credential fetch;
