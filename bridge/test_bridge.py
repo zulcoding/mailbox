@@ -955,6 +955,33 @@ class BridgeIdentityTest(unittest.TestCase):
         backend.verify_identity()  # must not raise
         self.assertEqual(seen, [("whoami", {})])
 
+    def test_wildcard_or_out_of_scope_send_to_refused(self):
+        # Luna final P2: send_to presence alone is not scope proof.
+        for send_to in (["*"], ["dot", "*"], ["evil"], ["dot", "evil"],
+                        [], [""], ["  "], [7], ["dot", "DOT"],
+                        "dot", None):
+            backend, _ = self._backend(
+                {"principal": "muse", "auth_mode": "principal",
+                 "send_to": send_to, "act_as": []})
+            with self.assertRaises(SystemExit, msg=repr(send_to)):
+                backend.verify_identity()
+
+    def test_known_scope_variants_accepted(self):
+        for send_to in (["dot", "gemini", "mia-mia", "muse-anak"],
+                        [" MIA "], ["rizky", "nay"]):
+            backend, _ = self._backend(
+                {"principal": "muse", "auth_mode": "principal",
+                 "send_to": send_to, "act_as": []})
+            backend.verify_identity()  # must not raise
+
+    def test_act_as_delegation_refused(self):
+        for act_as in (["dot"], ["muse"], None, "dot"):
+            backend, _ = self._backend(
+                {"principal": "muse", "auth_mode": "principal",
+                 "send_to": ["dot"], "act_as": act_as})
+            with self.assertRaises(SystemExit, msg=repr(act_as)):
+                backend.verify_identity()
+
     def test_admin_identity_refused(self):
         backend, _ = self._backend(
             {"principal": None, "auth_mode": "admin",

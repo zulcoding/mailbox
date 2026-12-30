@@ -39,6 +39,12 @@ VERSION = "1"
 SENDER = "muse"
 RECIPIENT_ALLOWLIST = frozenset(
     {"dot", "gemini", "mia", "varza", "mas", "rizevarza", "nay", "rizky"})
+# Upstream principal names the scoped muse credential may be allowed to
+# send to: the bridge recipients plus the server roster's default muse
+# destinations (server DEFAULT_SEND_TO). Anything else in whoami send_to
+# (wildcards included) means the credential is scoped wider than this
+# bridge and startup must refuse (issue #14).
+UPSTREAM_SEND_TO_ALLOWLIST = RECIPIENT_ALLOWLIST | {"mia-mia", "muse-anak"}
 CHANNELS = frozenset({"umum"}) | RECIPIENT_ALLOWLIST
 MAX_BODY_CHARS = 8000
 MAX_SUBJECT_CHARS = 200
@@ -352,11 +358,24 @@ class McpMailboxBackend:
                 "could not verify upstream mailbox identity via whoami; "
                 "refusing to start") from None
         principal = data.get("principal") if isinstance(data, dict) else None
+        send_to = data.get("send_to") if isinstance(data, dict) else None
+        # Scope must be proven, not just present: a non-empty list of
+        # known destination names only. Wildcards ("*"), unknown or
+        # out-of-scope destinations, blanks, duplicates, and any act_as
+        # delegation all mean the credential is wider than this bridge.
+        scope_ok = (
+            isinstance(send_to, list) and len(send_to) > 0
+            and all(isinstance(name, str) for name in send_to)
+            and len({name.strip().lower() for name in send_to})
+            == len(send_to)
+            and {name.strip().lower() for name in send_to}
+            <= UPSTREAM_SEND_TO_ALLOWLIST
+            and data.get("act_as") == [])
         if (not isinstance(data, dict)
                 or data.get("auth_mode") != "principal"
                 or not isinstance(principal, str)
                 or principal.strip().lower() != SENDER
-                or not isinstance(data.get("send_to"), list)):
+                or not scope_ok):
             raise SystemExit(
                 "upstream mailbox credential is not the scoped muse "
                 "principal (admin or foreign identity); refusing to start")
