@@ -580,6 +580,42 @@ class CompatTests(unittest.TestCase):
                           "include_archive": True})
         self.assertFalse(mc._list_is_default(a))
 
+    def test_identity_defaults_follow_configured_principal(self):
+        # Issue #25: list --recipient / post+send-file --sender must
+        # default to the configured principal, not hardcoded "muse".
+        parse = mc._build_parser().parse_args
+        with mock.patch.dict(os.environ,
+                             {"MAILBOX_RECIPIENT": " Dot "}):
+            os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
+            a = mc._resolve_identity_defaults(parse(["list"]))
+            self.assertEqual(a.recipient, "dot")
+            a = mc._resolve_identity_defaults(
+                parse(["post", "--subject", "s"]))
+            self.assertEqual(a.sender, "dot")
+            self.assertEqual(a.recipient, "gemini")  # destination kept
+            a = mc._resolve_identity_defaults(
+                parse(["send-file", "f.bin", "--subject", "s"]))
+            self.assertEqual(a.sender, "dot")
+            self.assertEqual(a.recipient, "dot")  # destination kept
+            # Explicit argument still wins over configured identity.
+            a = mc._resolve_identity_defaults(
+                parse(["list", "--recipient", "muse"]))
+            self.assertEqual(a.recipient, "muse")
+            a = mc._resolve_identity_defaults(
+                parse(["post", "--subject", "s", "--sender", "mia"]))
+            self.assertEqual(a.sender, "mia")
+
+    def test_identity_defaults_backcompat_muse_without_env(self):
+        parse = mc._build_parser().parse_args
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAILBOX_RECIPIENT", None)
+            os.environ.pop("MAILBOX_SSE_RECIPIENT", None)
+            a = mc._resolve_identity_defaults(parse(["list"]))
+            self.assertEqual(a.recipient, "muse")
+            a = mc._resolve_identity_defaults(
+                parse(["post", "--subject", "s"]))
+            self.assertEqual(a.sender, "muse")
+
     def test_sanitize(self):
         s = mc._sanitize("GET https://mailbox.halotec.my.id/abc123/mcp "
                          "failed abc123", "abc123")
