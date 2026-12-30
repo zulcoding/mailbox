@@ -300,6 +300,26 @@ def mcp_principal_mode() -> bool:
 IDENTITY_PROTOCOL = 2
 
 
+def _pinned_scope():
+    """Operator-pinned expected scope, or None (Dot PR46 P2).
+
+    MAILBOX_EXPECTED_SEND_TO / MAILBOX_EXPECTED_ACT_AS, comma-
+    separated names. Unset = server ACL is sole scope authority
+    (assertion shape-checked only). Set (even empty) = exact set
+    equality required. Part of the bound daemon identity: changing
+    it requires daemon-restart, exactly like mode/principal/origin.
+    Never inferred from a client request."""
+    pinned = {}
+    for field, env in (("send_to", "MAILBOX_EXPECTED_SEND_TO"),
+                       ("act_as", "MAILBOX_EXPECTED_ACT_AS")):
+        raw = os.environ.get(env)
+        if raw is not None:
+            pinned[field] = sorted({v.strip().lower()
+                                    for v in raw.split(",")
+                                    if v.strip()})
+    return pinned or None
+
+
 def daemon_identity(principal=None, recipient=None):
     """Auth identity a daemon must have to serve this CLI process.
 
@@ -311,7 +331,8 @@ def daemon_identity(principal=None, recipient=None):
     # mailbox origin must never serve this CLI (issue #13).
     return {"auth_mode": "principal" if mode else "legacy",
             "principal": ident, "origin": _mailbox_base(),
-            "identity_protocol": IDENTITY_PROTOCOL}
+            "identity_protocol": IDENTITY_PROTOCOL,
+            "expected_scope": _pinned_scope()}
 
 
 def mcp_endpoint(secret_provider=fetch_secret,
@@ -479,7 +500,8 @@ def _check_daemon_identity(status, expected=None):
     actual = {"auth_mode": status.get("auth_mode"),
               "principal": status.get("principal"),
               "origin": status.get("origin"),
-              "identity_protocol": status.get("identity_protocol")}
+              "identity_protocol": status.get("identity_protocol"),
+              "expected_scope": status.get("expected_scope")}
     if actual != expected:
         raise DaemonIdentityMismatch(
             f"daemon auth identity mismatch: running daemon "
@@ -502,23 +524,6 @@ class IdentityAssertionError(RuntimeError):
     """Server-derived authenticated identity != configured identity
     (or assertion unavailable/malformed). Terminal: never retried,
     never a direct/admin fallback (issue #12)."""
-
-
-def _pinned_scope():
-    """Operator-pinned expected scope, or None (Dot PR46 P2).
-
-    MAILBOX_EXPECTED_SEND_TO / MAILBOX_EXPECTED_ACT_AS, comma-
-    separated names. Unset = server ACL is sole scope authority
-    (assertion shape-checked only). Set (even empty) = exact set
-    equality required. Never inferred from a client request."""
-    pinned = {}
-    for field, env in (("send_to", "MAILBOX_EXPECTED_SEND_TO"),
-                       ("act_as", "MAILBOX_EXPECTED_ACT_AS")):
-        raw = os.environ.get(env)
-        if raw is not None:
-            pinned[field] = {v.strip().lower()
-                             for v in raw.split(",") if v.strip()}
-    return pinned or None
 
 
 async def _verify_session_identity(session, expected, timeout=None):
@@ -558,13 +563,13 @@ async def _verify_session_identity(session, expected, timeout=None):
                         admin=want_mode == "admin")
           and _scope_ok(assertion.get("act_as"),
                         admin=want_mode == "admin"))
-    pinned = _pinned_scope()
+    pinned = expected.get("expected_scope")
     if ok and pinned:
         for field, want in pinned.items():
             actual_scope = assertion.get(field)
             if (not isinstance(actual_scope, list)
                     or {v.strip().lower() for v in actual_scope}
-                    != want):
+                    != set(want)):
                 ok = False
     if not ok:
         actual = assertion if isinstance(assertion, dict) else {}
@@ -1161,6 +1166,10 @@ class DaemonCore:
         self._session = None
         self._stack = None
         self._verified_identity = None  # server whoami assertion
+        # Set synchronously on SSE auth rejection (principal mode):
+        # the existing session/assertion is unusable from this
+        # instant, before async cleanup runs (Dot PR46 R2 P2).
+        self._identity_invalidated = False
         self._lock = asyncio.Lock()
         self._secret_lock = asyncio.Lock()
         self._last_ok = 0.0
@@ -1239,6 +1248,14 @@ class DaemonCore:
 
     async def _call_raw(self, tool, args):
         """Caller holds the lock. Raises DaemonCallError with sent flag."""
+        if self._identity_invalidated:
+            # Cleanup pending: rejected assertion must not dispatch.
+            raise DaemonCallError(
+                "authenticated identity invalidated by SSE auth "
+                "rejection on the shared principal credential; "
+                "refusing to dispatch until cleanup + re-"
+                "verification complete (no fallback)",
+                unknown_outcome=False, identity_mismatch=True)
         try:
             session = await self.ensure_session()
         except IdentityAssertionError as exc:
@@ -1342,12 +1359,14 @@ class DaemonCore:
         uses a different credential from SSE: leave it alone."""
         if not self._mcp_principal:
             return
+        self._identity_invalidated = True  # immediate, pre-cleanup
         async def _invalidate():
             async with self._lock:
                 await self.close_session()
                 async with self._sse_secret_lock:
                     self._sse_secrets.pop(
                         self._identity["principal"], None)
+                self._identity_invalidated = False
                 self._log(f"mcp session invalidated: sse auth "
                           f"failed HTTP {status} on shared "
                           f"principal credential; next dispatch "
@@ -1363,6 +1382,7 @@ class DaemonCore:
               "principal": self._identity["principal"],
               "origin": self._identity["origin"],
               "identity_protocol": self._identity["identity_protocol"],
+              "expected_scope": self._identity["expected_scope"],
               "uptime_s": round(time.time() - self.started_at, 1),
               "ssh_fetch_count": self.ssh_fetch_count,
               "session_connected": self._session is not None,
@@ -2257,7 +2277,8 @@ def _daemon_admin(cmd):
                 {"auth_mode": st.get("auth_mode"),
                  "principal": st.get("principal"),
                  "origin": st.get("origin"),
-                 "identity_protocol": st.get("identity_protocol")}
+                 "identity_protocol": st.get("identity_protocol"),
+                 "expected_scope": st.get("expected_scope")}
                 == st["expected_identity"])
             print(json.dumps(st))
             return 0
