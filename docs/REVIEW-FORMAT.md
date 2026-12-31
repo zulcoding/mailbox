@@ -21,8 +21,8 @@ Required fields, types strict (unknown fields allowed, missing/wrong type = INVA
 | round | integer | >=1, increments per re-review of same PR |
 | head | string | full 40-char commit SHA reviewed |
 | ci | string | `pass` \| `fail` \| `pending` \| `missing` |
-| ci_ref | array of integer run IDs, or null | required non-null when ci=pass/fail |
-| audit | array of string | anchors actually checked (files, issue link, CI) |
+| ci_ref | array of positive integer run IDs, or null | ci=pass/fail: NON-EMPTY array, every ID a positive integer (empty list, 0, negative, non-integer = INVALID); ci=pending/missing: null |
+| audit | array of string | NON-EMPTY; anchors actually checked. PASS additionally requires at least one audit entry naming the exact-head CI evidence (run ID or CI check result at `head`) — empty audit or PASS without CI anchor = INVALID |
 | findings | array of object | each `{id,p,at,case,fix,test}` all strings, p in `P1\|P2\|P3`; empty array = no findings |
 
 Score: raw = 100-12*P1-6*P2-2*P3; cap = 84 if any P1 or ci != pass, else 89 if any P2, else 100; OVERALL = min(raw, cap); PASS iff OVERALL >= 95. First line `OVERALL <n>/100 PASS|HOLD` is the only `/100` in the comment.
@@ -32,7 +32,7 @@ Example (valid, PASS):
 {"format":"dot/1","kind":"verdict","reviewer":"dot","profile":"example/typescript@v2026-12-31","round":1,"head":"0123456789abcdef0123456789abcdef01234567","ci":"pass","ci_ref":[123456789],"audit":["diff read at exact head","CI green"],"findings":[]}
 ```
 
-Malformed example (INVALID, not HOLD-with-score): missing `head`, or `ci:"pass"` with `ci_ref:null`, or a second `/100` in prose.
+Malformed examples (INVALID, not HOLD-with-score): missing `head`; `ci:"pass"` with `ci_ref:null` or `ci_ref:[]` or `ci_ref:[0]`; PASS with `audit:[]` or no exact-head CI anchor in audit; a second `/100` in prose. Schema validity (this contract) is distinct from verification: a schema-valid verdict still requires the reviewer/consumer to verify the cited CI run actually ran at `head` and passed — an unverifiable citation cannot support PASS.
 
 ## CI sequence, same head (append-only)
 
