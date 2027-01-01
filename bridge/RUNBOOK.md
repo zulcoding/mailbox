@@ -20,7 +20,10 @@ Dokumen ini rencana saja; tidak ada service yang diubah oleh job ini.
    `MAILBOX_PATH_SECRET` utama/admin. Bila principal scoped muse belum
    ada, buat server-side dulu (approval terpisah). Verifikasi principal
    hanya bisa list inbox muse, post sebagai muse ke allowlist, ack pesan
-   muse sendiri; ack lintas inbox harus ditolak upstream juga.
+   muse sendiri; ack lintas inbox harus ditolak upstream juga. Bridge
+   kini menegakkan ini saat startup (issue #14): `whoami` upstream harus
+   membuktikan principal scoped `muse`; credential admin/principal lain
+   atau upstream tak terverifikasi = bridge menolak start (fail closed).
 6. **Access log dua hop aman credential**: proxy bridge access log off,
    dan upstream mailbox (Uvicorn) access log off atau path ter-redaksi —
    secret path tidak boleh masuk log mana pun. Verifikasi dengan request
